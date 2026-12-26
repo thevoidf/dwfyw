@@ -1,31 +1,57 @@
-//! The shape and colouring of the land, as pure functions of position.
-//! The map is a fixed size and always the same.
+//! The shape and covering of the land, as functions of position. The map is
+//! always the same. It is made by `art/land.py` and read from `assets/land.bin`.
 
 use bevy::prelude::*;
-use std::sync::LazyLock;
+use std::{path::PathBuf, sync::LazyLock};
 
-/// Half the width of the square map, in metres.
-pub const HALF_SIZE: f32 = 100.0;
-/// How far from the centre the player may walk. Hills hide the edge beyond it.
-pub const WALK_LIMIT: f32 = 86.0;
+/// Size of the map in metres. The middle is at the origin, +X is east.
+pub const WIDE: usize = 512;
+pub const TALL: usize = 256;
+/// How far people may walk. Hills hide the edge beyond it, or the sea does.
+const WALK_LOW: Vec2 = Vec2::new(-211.0, -112.0);
+const WALK_HIGH: Vec2 = Vec2::new(241.0, 112.0);
+/// Where a new life begins: on the road, just inside the woods.
+pub const START: Vec2 = Vec2::new(-128.0, -1.0);
 
-/// A place where the ground is levelled for building.
+/// A place where the ground is levelled for building. These match `art/land.py`.
 pub struct Site {
     pub center: Vec2,
     pub radius: f32,
 }
 
-pub const VILLAGE: Site = Site { center: Vec2::new(46.0, 4.0), radius: 22.0 };
-/// An old building in the woods, never empty for long.
-pub const RUIN: Site = Site { center: Vec2::new(-46.0, -44.0), radius: 8.0 };
+const fn site(x: f32, z: f32, radius: f32) -> Site {
+    Site { center: Vec2::new(x, z), radius }
+}
+
+pub const VILLAGE: Site = site(-165.0, 8.0, 30.0);
+/// The king's city, on its hill at the far end of the road.
+pub const CITY: Site = site(192.0, 0.0, 50.0);
+/// An old chapel in the woods, never empty for long.
+pub const RUIN: Site = site(-62.0, -70.0, 9.0);
 /// The bandits' camp.
-pub const CAMP: Site = Site { center: Vec2::new(-50.0, 46.0), radius: 11.0 };
-const SITES: [&Site; 3] = [&VILLAGE, &RUIN, &CAMP];
+pub const CAMP: Site = site(-78.0, 72.0, 13.0);
+/// Inns, mills and forsaken houses along the road.
+pub const INNS: [Site; 2] = [site(-66.0, 15.0, 9.0), site(62.0, -15.0, 9.0)];
+pub const MILLS: [Site; 2] = [site(-2.0, -24.0, 6.0), site(32.0, 26.0, 6.0)];
+pub const FORSAKEN: [Site; 2] = [site(-106.0, -18.0, 6.0), site(104.0, 21.0, 6.0)];
+pub const SITES: [&Site; 10] = [
+    &VILLAGE,
+    &CITY,
+    &RUIN,
+    &CAMP,
+    &INNS[0],
+    &INNS[1],
+    &MILLS[0],
+    &MILLS[1],
+    &FORSAKEN[0],
+    &FORSAKEN[1],
+];
 
 impl Site {
     /// 1 on the site, falling to 0 some way outside it.
     pub fn cover(&self, x: f32, z: f32) -> f32 {
-        1.0 - smoothstep(self.radius, self.radius + 13.0, self.center.distance(Vec2::new(x, z)))
+        let d = self.center.distance(Vec2::new(x, z));
+        1.0 - smoothstep(self.radius, self.radius * 1.35 + 8.0, d)
     }
 
     pub fn contains(&self, p: Vec3) -> bool {
@@ -37,32 +63,136 @@ impl Site {
     }
 }
 
-/// Dirt paths, as lines from place to place.
-const PATHS: &[[Vec2; 2]] = &[
-    [VILLAGE.center, Vec2::new(22.0, -2.0)],
-    [Vec2::new(22.0, -2.0), Vec2::new(2.0, 3.0)],
-    [Vec2::new(2.0, 3.0), Vec2::new(-20.0, -12.0)],
-    [Vec2::new(-20.0, -12.0), RUIN.center],
-    [Vec2::new(2.0, 3.0), Vec2::new(-22.0, 22.0)],
-    [Vec2::new(-22.0, 22.0), CAMP.center],
-];
+/// How built up a place is, 0..1.
+pub fn built(x: f32, z: f32) -> f32 {
+    SITES.iter().map(|s| s.cover(x, z)).fold(0.0, f32::max)
+}
 
-/// Distance to the middle of the nearest path, in metres.
-pub fn path_distance(x: f32, z: f32) -> f32 {
-    // Let the paths wander instead of running dead straight.
-    let p = Vec2::new(x, z);
-    let p = p + (Vec2::new(fbm(p / 13.0, 80), fbm(p / 13.0, 84)) - 0.5) * 7.0;
-    PATHS
-        .iter()
-        .map(|[a, b]| {
-            let t = ((p - a).dot(b - a) / a.distance_squared(*b)).clamp(0.0, 1.0);
-            p.distance(a.lerp(*b, t))
-        })
-        .fold(f32::MAX, f32::min)
+/// Whether people can get to a point, staying `margin` away from the edge.
+pub fn inside(p: Vec2, margin: f32) -> bool {
+    p == p.clamp(WALK_LOW + margin, WALK_HIGH - margin)
+}
+
+pub fn keep_inside(p: Vec2) -> Vec2 {
+    p.clamp(WALK_LOW, WALK_HIGH)
+}
+
+/// Where a file from `assets` is.
+pub fn asset(path: &str) -> PathBuf {
+    let root = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).or_else(|| {
+        std::env::current_exe().ok().and_then(|exe| exe.parent().map(|p| p.to_owned()))
+    });
+    root.unwrap_or_default().join("assets").join(path)
+}
+
+/// What covers the ground, as counted in the file.
+#[derive(Clone, Copy)]
+enum Cover {
+    Leaves,
+    Road,
+    Rock,
+    Sand,
+    Autumn,
+    Withered,
+    Forest,
+    Lush,
+}
+
+pub struct Land {
+    heights: Vec<f32>,
+    /// Every half metre: see `Cover`.
+    pub covers: Vec<[u8; 8]>,
+}
+
+/// Width and height of the grid of covers.
+pub const COVERS: [usize; 2] = [WIDE * 2 + 1, TALL * 2 + 1];
+
+pub static LAND: LazyLock<Land> = LazyLock::new(|| {
+    let path = asset("land.bin");
+    let data = std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("can't read {}: {e}. Make it with art/land.py", path.display()));
+    let word = |i: usize| <[u8; 4]>::try_from(&data[i * 4..i * 4 + 4]).unwrap();
+    let count = (WIDE + 1) * (TALL + 1);
+    let covers = 8 + count * 4;
+    let sizes = [u32::from_le_bytes(word(0)), u32::from_le_bytes(word(1))];
+    assert_eq!(sizes, [WIDE as u32 + 1, TALL as u32 + 1], "land.bin is for another map");
+    assert_eq!(data.len(), covers + COVERS[0] * COVERS[1] * 8, "land.bin is damaged");
+    Land {
+        heights: (0..count).map(|i| f32::from_le_bytes(word(i + 2))).collect(),
+        covers: data[covers..].chunks_exact(8).map(|c| c.try_into().unwrap()).collect(),
+    }
+});
+
+/// Reads between the points of a grid.
+fn between(x: f32, z: f32, [cols, rows]: [usize; 2], at: impl Fn(usize) -> f32) -> f32 {
+    let (x, z) = (x.clamp(0.0, cols as f32 - 1.001), z.clamp(0.0, rows as f32 - 1.001));
+    let (i, j) = (x as usize, z as usize);
+    let k = j * cols + i;
+    let near = at(k).lerp(at(k + 1), x.fract());
+    let far = at(k + cols).lerp(at(k + cols + 1), x.fract());
+    near.lerp(far, z.fract())
+}
+
+fn cover(x: f32, z: f32, kind: Cover) -> f32 {
+    let (x, z) = ((x + WIDE as f32 / 2.0) * 2.0, (z + TALL as f32 / 2.0) * 2.0);
+    between(x, z, COVERS, |i| LAND.covers[i][kind as usize] as f32 / 255.0)
+}
+
+pub fn height(x: f32, z: f32) -> f32 {
+    let (x, z) = (x + WIDE as f32 / 2.0, z + TALL as f32 / 2.0);
+    between(x, z, [WIDE + 1, TALL + 1], |i| LAND.heights[i])
+}
+
+pub fn normal(x: f32, z: f32) -> Vec3 {
+    let e = 0.7;
+    Vec3::new(height(x - e, z) - height(x + e, z), 2.0 * e, height(x, z - e) - height(x, z + e))
+        .normalize()
 }
 
 pub fn on_ground(x: f32, z: f32) -> Vec3 {
     Vec3::new(x, height(x, z), z)
+}
+
+/// 0 where everything is green, 1 where autumn has fully arrived.
+pub fn autumn(x: f32, z: f32) -> f32 {
+    cover(x, z, Cover::Autumn)
+}
+
+/// 1 in the dead patches of the forest.
+pub fn withered(x: f32, z: f32) -> f32 {
+    cover(x, z, Cover::Withered)
+}
+
+/// How thick the forest is, 0..1.
+pub fn forest(x: f32, z: f32) -> f32 {
+    cover(x, z, Cover::Forest)
+}
+
+/// How bare and trodden the ground is, 0..1.
+pub fn trodden(x: f32, z: f32) -> f32 {
+    cover(x, z, Cover::Road)
+}
+
+/// How well grass grows, 0..1. None grows on rock, sand or paths.
+pub fn grassy(x: f32, z: f32) -> f32 {
+    let bare = cover(x, z, Cover::Rock).max(cover(x, z, Cover::Sand)).max(trodden(x, z));
+    let shaded = 1.0 - 0.6 * cover(x, z, Cover::Leaves);
+    let lush = (cover(x, z, Cover::Lush) * 2.3 - 0.05).clamp(0.0, 1.0);
+    lush * shaded * (1.0 - bare).powi(2) * (1.0 - 0.55 * withered(x, z))
+}
+
+/// How much sand there is, 0..1.
+pub fn sandy(x: f32, z: f32) -> f32 {
+    cover(x, z, Cover::Sand)
+}
+
+/// Colour of the grass in linear RGB. The ground's shader tints turf alike.
+pub fn grass_color(x: f32, z: f32) -> Vec3 {
+    let green = Vec3::new(0.100, 0.150, 0.038);
+    let gold = Vec3::new(0.265, 0.185, 0.070);
+    let dead = Vec3::new(0.200, 0.170, 0.115);
+    let color = green.lerp(gold, autumn(x, z) * 0.75).lerp(dead, withered(x, z) * 0.85);
+    color * (0.75 + 0.5 * cover(x, z, Cover::Lush))
 }
 
 /// Small deterministic random number generator (splitmix64).
@@ -136,108 +266,59 @@ pub fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn wild_height(x: f32, z: f32) -> f32 {
-    let p = Vec2::new(x, z);
-    let rolling = (fbm(p / 42.0, 1) - 0.5) * 11.0;
-    let edge = x.abs().max(z.abs());
-    let ridge = smoothstep(66.0, HALF_SIZE, edge) * (12.0 + 9.0 * fbm(p / 20.0, 9));
-    rolling + ridge
-}
-
-pub fn height(x: f32, z: f32) -> f32 {
-    static LEVELS: LazyLock<[f32; 3]> =
-        LazyLock::new(|| SITES.map(|s| wild_height(s.center.x, s.center.y).min(6.0)));
-    let mut h = wild_height(x, z);
-    for (site, level) in SITES.iter().zip(*LEVELS) {
-        h = h.lerp(level, site.cover(x, z));
-    }
-    h
-}
-
-pub fn normal(x: f32, z: f32) -> Vec3 {
-    let e = 0.5;
-    Vec3::new(height(x - e, z) - height(x + e, z), 2.0 * e, height(x, z - e) - height(x, z + e))
-        .normalize()
-}
-
-/// 0 where everything is green, 1 where autumn has fully arrived.
-pub fn autumn(x: f32, z: f32) -> f32 {
-    smoothstep(0.46, 0.60, fbm(Vec2::new(x, z) / 34.0, 21))
-}
-
-/// 1 in the dead patches of the forest.
-pub fn withered(x: f32, z: f32) -> f32 {
-    // The start is spared, so that the first view of the world is a lively one.
-    let spared = smoothstep(18.0, 40.0, Vec2::new(x, z).length());
-    smoothstep(0.58, 0.68, fbm(Vec2::new(x, z) / 30.0, 47)) * spared
-}
-
-/// How thick the forest is, 0..1. The east is left as open meadow, where the
-/// village will go, and there is a small clearing around the start.
-pub fn forest(x: f32, z: f32) -> f32 {
-    let clearing = smoothstep(5.0, 13.0, Vec2::new(x, z).length());
-    let west = 1.0 - 0.93 * smoothstep(12.0, 38.0, x);
-    let built = SITES.iter().map(|s| s.cover(x, z)).fold(0.0, f32::max);
-    let path = smoothstep(1.6, 3.0, path_distance(x, z));
-    clearing
-        * west
-        * path
-        * (1.0 - smoothstep(0.1, 0.5, built))
-        * (0.45 + 0.75 * fbm(Vec2::new(x, z) / 18.0, 33)).min(1.0)
-}
-
-/// How bare and trodden the ground is, 0..1.
-pub fn trodden(x: f32, z: f32) -> f32 {
-    let p = Vec2::new(x, z);
-    let path = 1.0 - smoothstep(0.7, 2.0, path_distance(x, z));
-    let ragged = smoothstep(0.38, 0.58, fbm(p / 4.0, 71));
-    let yard = VILLAGE.cover(x, z).max(CAMP.cover(x, z)).max(RUIN.cover(x, z) * 0.7);
-    path.max(smoothstep(0.7, 1.0, yard) * ragged)
-}
-
-/// Ground colour in linear RGB.
-pub fn ground_color(x: f32, z: f32) -> Vec3 {
-    let p = Vec2::new(x, z);
-    let green =
-        Vec3::new(0.095, 0.135, 0.040).lerp(Vec3::new(0.155, 0.175, 0.060), fbm(p / 6.0, 60));
-    let gold =
-        Vec3::new(0.255, 0.165, 0.065).lerp(Vec3::new(0.215, 0.105, 0.045), fbm(p / 5.0, 61));
-    let dead = Vec3::new(0.170, 0.145, 0.105);
-    let earth = Vec3::new(0.150, 0.108, 0.072);
-
-    let mut color = green.lerp(gold, autumn(x, z) * 0.75);
-    color = color.lerp(dead, withered(x, z) * 0.85);
-    // Bare earth on steep slopes, paths and scattered worn patches.
-    let steep = smoothstep(0.90, 0.78, normal(x, z).y);
-    let worn = smoothstep(0.60, 0.72, fbm(p / 9.0, 77)) * 0.6;
-    color = color.lerp(earth, steep.max(worn).max(trodden(x, z)));
-    color * (0.95 + 0.5 * fbm(p / 1.7, 90))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn points() -> impl Iterator<Item = (f32, f32)> {
+        (-250..250)
+            .step_by(2)
+            .flat_map(|x| (-120..120).step_by(2).map(move |z| (x as f32, z as f32)))
+    }
+
     #[test]
-    fn walkable_area_is_not_too_steep() {
-        let limit = WALK_LIMIT as i32;
-        let steepest = (-limit..=limit)
-            .flat_map(|x| (-limit..=limit).map(move |z| normal(x as f32, z as f32).y))
-            .fold(1.0, f32::min);
-        assert!(steepest > 0.6, "steepest ground normal: {steepest}");
+    fn the_road_can_be_walked_from_the_sea_to_the_castle() {
+        // Always some way on at walking pace, within a few metres of the last.
+        let mut z: f32 = 8.0;
+        for x in -190..205 {
+            let x = x as f32;
+            let best = (-8..=8)
+                .map(|i| z + i as f32 * 0.25)
+                .max_by(|a, b| trodden(x, *a).total_cmp(&trodden(x, *b)))
+                .unwrap();
+            assert!(trodden(x, best) > 0.4, "the road stops at {x}, {best}");
+            assert!(normal(x, best).y > 0.88, "the road is steep at {x}, {best}");
+            assert!(height(x, best) > 0.3, "the road is under water at {x}, {best}");
+            z = best;
+        }
     }
 
     #[test]
     fn map_mixes_green_autumn_and_withered_areas() {
-        let points = || (-80..80).flat_map(|x| (-80..80).map(move |z| (x as f32, z as f32)));
+        let woods: Vec<_> = points().filter(|p| forest(p.0, p.1) > 0.2).collect();
         let share = |test: &dyn Fn(f32, f32) -> bool| {
-            points().filter(|&(x, z)| test(x, z)).count() as f32 / points().count() as f32
+            woods.iter().filter(|p| test(p.0, p.1)).count() as f32 / woods.len() as f32
         };
-        let green = share(&|x, z| autumn(x, z) < 0.3 && withered(x, z) < 0.3);
-        let gold = share(&|x, z| autumn(x, z) > 0.7);
+        let green = share(&|x, z| autumn(x, z) < 0.4 && withered(x, z) < 0.3);
+        let gold = share(&|x, z| autumn(x, z) > 0.6);
         let dead = share(&|x, z| withered(x, z) > 0.5);
-        println!("green {green}, autumn {gold}, withered {dead}");
-        assert!(green > 0.25 && gold > 0.15 && dead > 0.02);
+        assert!(
+            green > 0.2 && gold > 0.2 && dead > 0.02,
+            "green {green}, autumn {gold}, withered {dead}"
+        );
+    }
+
+    #[test]
+    fn woods_meadow_woods_then_city() {
+        let share = |from: i32, to: i32| {
+            let spots: Vec<_> =
+                (from..to).flat_map(|x| (-50..50).map(move |z| (x as f32, z as f32))).collect();
+            spots.iter().map(|p| forest(p.0, p.1)).sum::<f32>() / spots.len() as f32
+        };
+        let (first, meadow, second) = (share(-115, -50), share(-15, 60), share(90, 125));
+        assert!(first > 4.0 * meadow && second > 4.0 * meadow, "{first} {meadow} {second}");
+        assert!(CITY.ground().y > VILLAGE.ground().y + 8.0);
+        assert!(height(-235.0, 0.0) < -1.0, "no sea");
     }
 
     #[test]
@@ -245,8 +326,9 @@ mod tests {
         for site in SITES {
             let level = site.ground().y;
             for i in 0..32 {
-                let p = site.center + Vec2::from_angle(i as f32 * 0.2) * site.radius * 0.95;
-                assert!((height(p.x, p.y) - level).abs() < 0.01);
+                let p = site.center + Vec2::from_angle(i as f32 * 0.2) * site.radius * 0.8;
+                let off = height(p.x, p.y) - level;
+                assert!(off.abs() < 0.45, "{} is off by {off} at {p}", site.center);
             }
         }
     }

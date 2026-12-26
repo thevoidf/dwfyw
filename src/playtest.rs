@@ -31,7 +31,7 @@ use bevy::{
         mouse::AccumulatedMouseMotion,
     },
     prelude::*,
-    render::view::screenshot::{Screenshot, save_to_disk},
+    render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
     window::{PresentMode, PrimaryWindow},
 };
 use std::{f32::consts::PI, path::PathBuf};
@@ -178,6 +178,16 @@ impl Hands<'_, '_> {
     }
 }
 
+/// One bad number anywhere in a frame can turn all of it black.
+fn not_black(shot: On<ScreenshotCaptured>, mut test: ResMut<Playtest>) {
+    let bytes = shot.image.data.as_deref().unwrap_or_default();
+    let lit = bytes.chunks_exact(4).step_by(97).filter(|p| p[..3].iter().any(|&c| c > 12)).count();
+    if lit * 97 * 4 * 20 < bytes.len() {
+        println!("FAIL a picture is black");
+        test.failures += 1;
+    }
+}
+
 #[derive(Default)]
 struct Script(Vec<Step>);
 
@@ -213,7 +223,10 @@ impl Script {
     fn shot(&mut self, name: &'static str) {
         self.once(move |h| {
             let path = h.test.dir.join(format!("{name}.png"));
-            h.commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+            h.commands
+                .spawn(Screenshot::primary_window())
+                .observe(save_to_disk(path))
+                .observe(not_black);
         });
         self.wait(0.15);
     }
@@ -505,7 +518,7 @@ fn village(s: &mut Script) {
         // Next to the forge, so iron can be worked.
         h.bag.add(Item::IronOre, 2);
         h.bag.add(Item::Wood, 1);
-        h.put(world::anvil());
+        h.put(world::smithy() * Vec3::new(0.0, 0.0, 1.0));
     });
     s.wait(0.4);
     s.tap(KeyCode::KeyC);
@@ -613,7 +626,10 @@ fn fight(s: &mut Script) {
         if t > 2.0 && !pictured {
             pictured = true;
             let path = h.test.dir.join("2-fight.png");
-            h.commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+            h.commands
+                .spawn(Screenshot::primary_window())
+                .observe(save_to_disk(path))
+                .observe(not_black);
         }
         let done = foe.is_none() || t > 25.0;
         if done {
@@ -829,12 +845,21 @@ fn events(s: &mut Script) {
 fn views(s: &mut Script) {
     let at = |x: f32, z: f32| on_ground(x, z) + Vec3::Y * 1.7;
     for (name, from, to) in [
-        ("1-forest", at(-14.0, -14.0), at(-40.0, -30.0)),
-        ("2-path", at(16.0, -1.0), at(-10.0, 0.0)),
-        ("3-village", at(28.0, 0.0), at(50.0, 5.0)),
-        ("4-square", at(37.0, 12.0), at(52.0, -6.0)),
-        ("5-withered", at(-30.0, 5.0), at(-60.0, 10.0)),
-        ("6-hills", at(10.0, 30.0), at(0.0, 90.0)),
+        ("01-start", at(-126.0, -1.0), at(-150.0, 4.0)),
+        ("02-village", at(-138.0, 3.0), at(-165.0, 6.0)),
+        ("03-square", at(-158.0, 14.0), at(-172.0, -12.0)),
+        ("04-shore", at(-190.0, 6.0), at(-210.0, 16.0)),
+        ("05-forest", at(-100.0, 34.0), at(-80.0, 40.0)),
+        ("06-inn", at(-60.0, 2.0), at(-67.0, 16.0)),
+        ("07-ruin", at(-72.0, -54.0), at(-62.0, -70.0)),
+        ("08-camp", at(-81.0, 52.0), at(-78.0, 72.0)),
+        ("09-mill", at(-16.0, -8.0), at(-2.0, -26.0) + Vec3::Y * 4.0),
+        ("10-meadow", at(6.0, 4.0), at(40.0, 8.0)),
+        ("11-forsaken", at(96.0, 10.0), at(104.0, 21.0)),
+        ("12-city", at(122.0, 0.0), at(150.0, 0.0) + Vec3::Y * 5.0),
+        ("13-street", at(158.0, 0.0), at(190.0, 0.0) + Vec3::Y * 2.0),
+        ("14-keep", at(196.0, 4.0), at(216.0, 0.0) + Vec3::Y * 5.0),
+        ("15-hills", at(20.0, 10.0), at(10.0, 90.0) + Vec3::Y * 4.0),
     ] {
         s.once(move |h| h.put(from - Vec3::Y * 1.7));
         s.until(move |h, t| {

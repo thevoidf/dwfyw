@@ -5,7 +5,7 @@ use crate::{
     people::{self, CLOTHS, HAIR_COLORS, Hair, Look, Outfit, SKINS},
     player::{Controls, Identity, set_cursor},
     story::{Background, Story},
-    terrain::{Rng, on_ground},
+    terrain::{Rng, START, on_ground},
     textures::Materials,
     world::WorldReset,
 };
@@ -169,7 +169,7 @@ fn show_preview(
     mut camera: Single<&mut Transform, With<Camera3d>>,
     mut shown: Local<Option<[usize; 6]>>,
 ) {
-    let feet = on_ground(-2.0, 2.0);
+    let feet = on_ground(START.x - 2.0, START.y + 2.0);
     let eye = feet + Vec3::new(1.5, 1.45, 1.75);
     let side = (feet - eye).with_y(0.0).normalize().cross(Vec3::Y);
     **camera =

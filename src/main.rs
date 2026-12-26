@@ -31,7 +31,7 @@ pub enum Layer {
 
 #[derive(States, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Screen {
-    /// Until the assets that never change have been made.
+    /// Until the models have been read.
     #[default]
     Loading,
     /// Choosing who to be. A new world is laid out on the way in.
@@ -56,8 +56,8 @@ fn main() -> AppExit {
         PhysicsPlugins::default(),
     ))
     .init_state::<Screen>()
-    .add_systems(PostStartup, |mut next: ResMut<NextState<Screen>>| next.set(Screen::Menu))
     .add_plugins((
+        buildings::plugin,
         menu::plugin,
         world::plugin,
         npc::plugin,

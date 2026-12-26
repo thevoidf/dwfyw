@@ -1,12 +1,18 @@
-//! Surface textures, computed at startup. Colour textures are mostly grey and
-//! get multiplied by the vertex colour, so one texture serves many colours.
+//! Every material in the game. Walls, roofs and the ground use textures made
+//! by `art/surfaces.py`. The others are computed here: mostly grey, to be
+//! multiplied by the vertex colour, so that one texture serves many colours.
 
-use crate::terrain::{Rng, smoothstep};
+use crate::terrain::{self, COVERS, LAND, Rng, smoothstep};
 use bevy::{
     asset::RenderAssetUsages,
-    image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
+    image::{
+        CompressedImageFormats, ImageAddressMode, ImageFilterMode, ImageSampler,
+        ImageSamplerDescriptor, ImageType,
+    },
+    pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    render::render_resource::{AsBindGroup, Extent3d, TextureDimension, TextureFormat},
+    shader::ShaderRef,
 };
 use std::f32::consts::TAU;
 
@@ -15,14 +21,17 @@ const SIZE: usize = 256;
 /// Every material in the game.
 #[derive(Resource, Clone)]
 pub struct Materials {
-    pub ground: Handle<StandardMaterial>,
+    pub ground: Handle<GroundMaterial>,
+    pub water: Handle<WaterMaterial>,
     pub bark: Handle<StandardMaterial>,
-    pub planks: Handle<StandardMaterial>,
-    /// Natural rock, and blocks laid by people.
+    pub oak: Handle<StandardMaterial>,
+    /// Natural rock.
     pub stone: Handle<StandardMaterial>,
-    pub masonry: Handle<StandardMaterial>,
+    pub rubble: Handle<StandardMaterial>,
+    pub ashlar: Handle<StandardMaterial>,
     pub plaster: Handle<StandardMaterial>,
     pub thatch: Handle<StandardMaterial>,
+    pub tiles: Handle<StandardMaterial>,
     pub cloth: Handle<StandardMaterial>,
     pub metal: Handle<StandardMaterial>,
     pub plain: Handle<StandardMaterial>,
@@ -30,6 +39,148 @@ pub struct Materials {
     pub needles: Handle<StandardMaterial>,
     pub grass: Handle<StandardMaterial>,
     pub fire: Handle<StandardMaterial>,
+}
+
+impl Materials {
+    /// The material for a part of a building, by its name in `art/kit.py`.
+    pub fn named(&self, name: &str) -> &Handle<StandardMaterial> {
+        match name {
+            "oak" => &self.oak,
+            "rock" => &self.stone,
+            "rubble" => &self.rubble,
+            "ashlar" => &self.ashlar,
+            "plaster" => &self.plaster,
+            "thatch" => &self.thatch,
+            "tiles" => &self.tiles,
+            "cloth" => &self.cloth,
+            "iron" => &self.metal,
+            "straw" => &self.plain,
+            _ => panic!("no material called {name}"),
+        }
+    }
+}
+
+/// Turf, leaves, road, rock and sand, blended by what `land.bin` says is where.
+pub type GroundMaterial = ExtendedMaterial<StandardMaterial, Ground>;
+
+#[derive(Asset, AsBindGroup, Reflect, Clone)]
+pub struct Ground {
+    #[texture(100, dimension = "2d_array")]
+    #[sampler(101)]
+    colors: Handle<Image>,
+    #[texture(102, dimension = "2d_array")]
+    normals: Handle<Image>,
+    /// Leaves, road, rock, sand.
+    #[texture(103)]
+    #[sampler(104)]
+    cover: Handle<Image>,
+    /// Autumn, withered, forest, lush.
+    #[texture(105)]
+    mood: Handle<Image>,
+}
+
+impl MaterialExtension for Ground {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/ground.wesl".into()
+    }
+}
+
+pub type WaterMaterial = ExtendedMaterial<StandardMaterial, Water>;
+
+#[derive(Asset, AsBindGroup, Reflect, Clone)]
+pub struct Water {
+    /// How deep it is everywhere, up to 8 m.
+    #[texture(100)]
+    #[sampler(101)]
+    depth: Handle<Image>,
+}
+
+impl MaterialExtension for Water {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/water.wesl".into()
+    }
+}
+
+const REPEAT: ImageSamplerDescriptor = ImageSamplerDescriptor {
+    address_mode_u: ImageAddressMode::Repeat,
+    address_mode_v: ImageAddressMode::Repeat,
+    address_mode_w: ImageAddressMode::Repeat,
+    mag_filter: ImageFilterMode::Linear,
+    min_filter: ImageFilterMode::Linear,
+    mipmap_filter: ImageFilterMode::Linear,
+    anisotropy_clamp: 8,
+    label: None,
+    lod_min_clamp: 0.0,
+    lod_max_clamp: 32.0,
+    compare: None,
+    border_color: None,
+};
+
+/// The pixels of a picture from `assets/textures`, followed by those of ever
+/// smaller copies for seeing it from afar.
+fn picture(name: &str) -> (u32, Vec<u8>) {
+    let path = terrain::asset(&format!("textures/{name}.png"));
+    let file = std::fs::read(&path).unwrap_or_else(|e| {
+        panic!("can't read {}: {e}. Make it with art/surfaces.py", path.display())
+    });
+    let image = Image::from_buffer(
+        &file,
+        ImageType::Extension("png"),
+        CompressedImageFormats::NONE,
+        false,
+        ImageSampler::Default,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .unwrap_or_else(|e| panic!("{} is damaged: {e}", path.display()));
+    let size = image.width();
+    let mut data = image.data.unwrap();
+    let (mut from, mut side) = (0, size as usize);
+    while side > 1 {
+        let half = side / 2;
+        data.reserve(half * half * 4);
+        for y in 0..half {
+            for x in 0..half {
+                let i = from + (y * 2 * side + x * 2) * 4;
+                for c in 0..4 {
+                    let at = |k: usize| data[i + k * 4 + c] as u32;
+                    let mean = (at(0) + at(1) + at(side) + at(side + 1) + 2) / 4;
+                    data.push(mean as u8);
+                }
+            }
+        }
+        from += side * side * 4;
+        side = half;
+    }
+    (size, data)
+}
+
+/// One picture, or several the same size in layers.
+fn layered(pictures: &[(u32, Vec<u8>)], srgb: bool) -> Image {
+    let size = pictures[0].0;
+    let layers = pictures.len() as u32;
+    let extent = Extent3d { width: size, height: size, depth_or_array_layers: layers };
+    let format = if srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm };
+    let mut image =
+        Image::new_uninit(extent, TextureDimension::D2, format, RenderAssetUsages::RENDER_WORLD);
+    image.data = Some(pictures.iter().flat_map(|p| p.1.iter().copied()).collect());
+    image.texture_descriptor.mip_level_count = size.ilog2() + 1;
+    image.sampler = ImageSampler::Descriptor(REPEAT);
+    image
+}
+
+/// Something known for every point of the map, to be looked up by shaders.
+fn chart<const N: usize>(
+    size: [usize; 2],
+    format: TextureFormat,
+    at: impl Fn(usize) -> [u8; N],
+) -> Image {
+    let extent =
+        Extent3d { width: size[0] as u32, height: size[1] as u32, depth_or_array_layers: 1 };
+    let data = (0..size[0] * size[1]).flat_map(at).collect();
+    let mut image =
+        Image::new(extent, TextureDimension::D2, data, format, RenderAssetUsages::RENDER_WORLD);
+    image.sampler = ImageSampler::linear();
+    image
 }
 
 /// Value noise that repeats every `cells` cells, so textures tile.
@@ -96,15 +247,7 @@ fn image(mut level: Vec<[f32; 4]>, srgb: bool, keep_cover: bool) -> Image {
         Image::new_uninit(extent, TextureDimension::D2, format, RenderAssetUsages::RENDER_WORLD);
     image.data = Some(data);
     image.texture_descriptor.mip_level_count = levels;
-    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        mag_filter: ImageFilterMode::Linear,
-        min_filter: ImageFilterMode::Linear,
-        mipmap_filter: ImageFilterMode::Linear,
-        anisotropy_clamp: 8,
-        ..default()
-    });
+    image.sampler = ImageSampler::Descriptor(REPEAT);
     image
 }
 
@@ -188,13 +331,59 @@ fn foliage(images: &mut Assets<Image>, needles: bool) -> StandardMaterial {
     }
 }
 
-pub fn create(images: &mut Assets<Image>, materials: &mut Assets<StandardMaterial>) -> Materials {
-    let ground = surface(images, 3.5, |u, v| {
-        let clods = tiling_fbm(u, v, (9, 9), 5, 1);
-        let grit = tiling_noise(u, v, (90, 90), 8);
-        let lumps = tiling_fbm(u, v, (30, 30), 2, 14).powi(2);
-        (clods + grit * 0.12 + lumps * 0.25, 0.55 + 0.55 * clods + 0.18 * grit)
+pub fn create(
+    images: &mut Assets<Image>,
+    materials: &mut Assets<StandardMaterial>,
+    grounds: &mut Assets<GroundMaterial>,
+    waters: &mut Assets<WaterMaterial>,
+) -> Materials {
+    const GROUND: [&str; 5] = ["turf", "leaves", "road", "rock", "sand"];
+    const WALLS: [&str; 7] = ["oak", "rock", "rubble", "ashlar", "plaster", "thatch", "tiles"];
+    // Reading them takes a while, so do it all at once.
+    let load = |names: &'static [&'static str]| {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    ["color", "normal"]
+                        .map(|k| scope.spawn(move || picture(&format!("{name}_{k}"))))
+                })
+                .collect();
+            let done = jobs.into_iter().map(|job| job.map(|j| j.join().unwrap()));
+            done.map(|[color, normal]| (color, normal)).unzip::<_, _, Vec<_>, Vec<_>>()
+        })
+    };
+    let (colors, normals) = load(&GROUND);
+    let ground = Ground {
+        colors: images.add(layered(&colors, true)),
+        normals: images.add(layered(&normals, false)),
+        cover: images.add(chart(COVERS, TextureFormat::Rgba8Unorm, |i| {
+            let c = LAND.covers[i];
+            [c[0], c[1], c[2], c[3]]
+        })),
+        mood: images.add(chart(COVERS, TextureFormat::Rgba8Unorm, |i| {
+            let c = LAND.covers[i];
+            [c[4], c[5], c[6], c[7]]
+        })),
+    };
+    let depth = images.add(chart(COVERS, TextureFormat::R8Unorm, |i| {
+        let x = (i % COVERS[0]) as f32 / 2.0 - terrain::WIDE as f32 / 2.0;
+        let z = (i / COVERS[0]) as f32 / 2.0 - terrain::TALL as f32 / 2.0;
+        [(-terrain::height(x, z) / 8.0 * 255.0).clamp(0.0, 255.0) as u8]
+    }));
+    let (colors, normals) = load(&WALLS);
+    let mut walls = colors.into_iter().zip(normals).zip(WALLS).map(|((color, normal), name)| {
+        materials.add(StandardMaterial {
+            base_color_texture: Some(images.add(layered(&[color], true))),
+            normal_map_texture: Some(images.add(layered(&[normal], false))),
+            perceptual_roughness: if name == "tiles" { 0.8 } else { 0.93 },
+            reflectance: 0.3,
+            ..default()
+        })
     });
+    let [oak, stone, rubble, ashlar, plaster, thatch, tiles] =
+        std::array::from_fn(|_| walls.next().unwrap());
+    drop(walls);
     let bark = surface(images, 5.0, |u, v| {
         // Deep vertical furrows, broken up by cracks.
         let warp = tiling_fbm(u, v, (4, 4), 3, 30) * 0.10;
@@ -202,46 +391,6 @@ pub fn create(images: &mut Assets<Image>, materials: &mut Assets<StandardMateria
         let furrow = smoothstep(0.28, 0.66, ridges);
         let patch = tiling_fbm(u, v, (3, 3), 3, 37);
         (furrow, 0.48 + 0.42 * furrow + 0.3 * (patch - 0.5))
-    });
-    let planks = surface(images, 3.0, |u, v| {
-        // Four boards across, grain running along V.
-        let board = (v * 4.0) as u32;
-        let across = (v * 4.0).fract();
-        let gap = smoothstep(0.0, 0.05, across) * smoothstep(1.0, 0.95, across);
-        let grain = tiling_fbm(u, v, (3, 44), 3, 50 + board);
-        let tone = Rng::new(board as u64 + 3).range(0.8, 1.05);
-        (gap * 1.2 + grain * 0.5, (0.45 + 0.55 * grain) * tone * (0.35 + 0.65 * gap))
-    });
-    let stone = surface(images, 4.5, |u, v| {
-        let rough = tiling_fbm(u, v, (6, 6), 6, 70);
-        let pits = tiling_fbm(u, v, (24, 24), 3, 77);
-        (rough + pits * 0.3, 0.40 + 0.62 * rough + 0.25 * (pits - 0.5))
-    });
-    let masonry = surface(images, 3.2, |u, v| {
-        // Rows of rough blocks, no two quite alike.
-        let warp = |seed| (tiling_fbm(u, v, (7, 7), 3, seed) - 0.5) * 0.035;
-        let (x, y) = ((u + warp(81)).rem_euclid(1.0), (v + warp(85)).rem_euclid(1.0));
-        let row = (y * 6.0) as u64;
-        let mut rng = Rng::new(row + 90);
-        let x = (x + rng.unit()).fract() * 4.0;
-        let (block, across) = (x as u64, x.fract());
-        let mut rng = Rng::new(row * 31 + block + 500);
-        let edge = (across.min(1.0 - across) / 4.0)
-            .min((y * 6.0).fract().min(1.0 - (y * 6.0).fract()) / 6.0);
-        let face = smoothstep(0.004, 0.020, edge);
-        let rough = tiling_fbm(u, v, (14, 14), 5, 70);
-        let height = face * rng.range(0.8, 1.2) + rough * 0.5;
-        (height, (0.42 + 0.5 * rough) * rng.range(0.8, 1.12) * (0.5 + 0.5 * face))
-    });
-    let plaster = surface(images, 1.6, |u, v| {
-        let lumps = tiling_fbm(u, v, (7, 7), 5, 90);
-        let stain = tiling_fbm(u, v, (2, 3), 4, 95);
-        (lumps, 0.58 + 0.25 * lumps + 0.45 * (stain - 0.45))
-    });
-    let thatch = surface(images, 4.0, |u, v| {
-        let straw = tiling_fbm(u, v, (70, 5), 3, 110);
-        let layer = (v * 4.0 + tiling_noise(u, v, (20, 1), 4) * 0.35).fract();
-        (straw + layer * 0.8, (0.35 + 0.75 * straw) * (0.55 + 0.45 * layer))
     });
     let cloth = surface(images, 1.2, |u, v| {
         let weave = ((u * TAU * 40.0).sin() * (v * TAU * 40.0).sin()) * 0.5 + 0.5;
@@ -256,8 +405,6 @@ pub fn create(images: &mut Assets<Image>, materials: &mut Assets<StandardMateria
     metal.perceptual_roughness = 0.5;
     metal.reflectance = 0.5;
     metal.cull_mode = None;
-    let mut thatch = thatch;
-    thatch.cull_mode = None;
     let mut cloth = cloth;
     cloth.cull_mode = None;
     let leaves = foliage(images, false);
@@ -270,13 +417,27 @@ pub fn create(images: &mut Assets<Image>, materials: &mut Assets<StandardMateria
     };
 
     Materials {
-        ground: materials.add(ground),
+        ground: grounds.add(GroundMaterial {
+            base: StandardMaterial { perceptual_roughness: 0.95, reflectance: 0.2, ..default() },
+            extension: ground,
+        }),
+        water: waters.add(WaterMaterial {
+            base: StandardMaterial {
+                perceptual_roughness: 0.12,
+                reflectance: 0.35,
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            },
+            extension: Water { depth },
+        }),
         bark: materials.add(bark),
-        planks: materials.add(planks),
-        stone: materials.add(stone),
-        masonry: materials.add(masonry),
-        plaster: materials.add(plaster),
-        thatch: materials.add(thatch),
+        oak,
+        stone,
+        rubble,
+        ashlar,
+        plaster,
+        thatch,
+        tiles,
         cloth: materials.add(cloth),
         metal: materials.add(metal),
         grass: materials.add(plain.clone()),

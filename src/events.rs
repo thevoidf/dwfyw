@@ -6,7 +6,7 @@ use crate::{
     npc::{FIRST_EVENT_GROUP, Mind, Npc, Role, Side, Spawner},
     player::{Controls, Player},
     story::Story,
-    terrain::{self, CAMP, RUIN, VILLAGE, on_ground},
+    terrain::{self, CAMP, CITY, RUIN, VILLAGE, on_ground},
     textures::Materials,
 };
 use bevy::prelude::*;
@@ -86,9 +86,9 @@ fn entrance(story: &mut Story, from: Vec3, distance: f32) -> Vec3 {
     let mut best = from;
     for _ in 0..24 {
         let p = from.xz() + Vec2::from_angle(story.rng.range(0.0, TAU)) * distance;
-        let inside = p.abs().max_element() < terrain::WALK_LIMIT - 4.0;
-        let built = [&VILLAGE, &RUIN, &CAMP].iter().any(|s| s.cover(p.x, p.y) > 0.2);
-        if inside && terrain::normal(p.x, p.y).y > 0.8 {
+        let built = terrain::built(p.x, p.y) > 0.2;
+        let dry = terrain::height(p.x, p.y) > 0.3;
+        if terrain::inside(p, 4.0) && dry && terrain::normal(p.x, p.y).y > 0.8 {
             best = on_ground(p.x, p.y);
             if !built {
                 break;
@@ -127,7 +127,7 @@ fn direct(
             && npc.mind != Mind::Leave
             && t.translation.distance(at) < 40.0
     });
-    let quiet = CAMP.contains(at) || RUIN.contains(at);
+    let quiet = CAMP.contains(at) || RUIN.contains(at) || CITY.contains(at);
     if (busy || quiet) && director.force.is_none() && !trap {
         director.countdown = 15.0;
         return;
@@ -195,7 +195,7 @@ fn direct(
         }
         Event::Raid => {
             // They come up the path.
-            let from = on_ground(VILLAGE.center.x - 30.0, VILLAGE.center.y - 4.0);
+            let from = on_ground(VILLAGE.center.x + 36.0, VILLAGE.center.y - 6.0);
             for i in 0..3 {
                 let raider = spawner.person(Role::Bandit, near(from, i), group);
                 // They keep coming, and attack whoever they meet first.

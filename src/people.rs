@@ -5,7 +5,7 @@ use crate::{
     Layer,
     items::{Item, ItemModels},
     meshes::{IRON, MeshBuilder, Ring, ring},
-    terrain::{Rng, WALK_LIMIT, smoothstep},
+    terrain::{Rng, keep_inside, smoothstep},
     textures::Materials,
 };
 use avian3d::{math::*, prelude::*};
@@ -583,8 +583,8 @@ fn walk(
             |_| MoveAndSlideHitResponse::Accept,
         );
         let mut position = moved.position.f32();
-        position.x = position.x.clamp(-WALK_LIMIT, WALK_LIMIT);
-        position.z = position.z.clamp(-WALK_LIMIT, WALK_LIMIT);
+        let kept = keep_inside(position.xz());
+        (position.x, position.z) = (kept.x, kept.y);
         transform.translation = position;
         velocity.0 = moved.projected_velocity;
     }

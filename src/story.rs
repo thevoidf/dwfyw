@@ -354,10 +354,9 @@ impl Story {
     /// Somewhere out in the woods, away from every building.
     pub fn wild_spot(&mut self, from_start: f32) -> Vec3 {
         loop {
-            let (x, z) = (self.rng.range(-70.0, 60.0), self.rng.range(-70.0, 70.0));
-            let near_site = [&VILLAGE, &RUIN, &CAMP].iter().any(|s| s.cover(x, z) > 0.0);
-            if !near_site && Vec2::new(x, z).length() > from_start && terrain::normal(x, z).y > 0.85
-            {
+            let (x, z) = (self.rng.range(-145.0, 60.0), self.rng.range(-72.0, 72.0));
+            let far = Vec2::new(x, z).distance(terrain::START) > from_start;
+            if far && terrain::built(x, z) == 0.0 && terrain::normal(x, z).y > 0.85 {
                 return terrain::on_ground(x, z);
             }
         }
@@ -421,7 +420,9 @@ pub fn describe_place(p: Vec3) -> String {
         ("the old ruin", RUIN.center),
         ("the bandits' camp", CAMP.center),
         ("the village", VILLAGE.center),
-        ("the clearing", Vec2::ZERO),
+        ("the forest inn", terrain::INNS[0].center),
+        ("the meadow inn", terrain::INNS[1].center),
+        ("the first mill", terrain::MILLS[0].center),
     ]
     .into_iter()
     .min_by(|a, b| a.1.distance(p.xz()).total_cmp(&b.1.distance(p.xz())))

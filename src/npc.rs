@@ -2,6 +2,7 @@
 
 use crate::{
     Layer, Life, Screen,
+    buildings::Buildings,
     dialogue::Talk,
     interact::{Died, Health, Hurt, InteractSystems, Loot},
     items::{Inventory, Item},
@@ -215,6 +216,7 @@ fn populate(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     materials: Res<Materials>,
+    buildings: Res<Buildings>,
     mut story: ResMut<Story>,
 ) {
     let mut spawner = Spawner {
@@ -224,16 +226,20 @@ fn populate(
         story: &mut story,
     };
     let doors = world::doorsteps();
-    spawner.person(Role::Innkeeper, doors[0], VILLAGERS);
-    spawner.person(Role::Elder, doors[1], VILLAGERS);
-    spawner.person(Role::Smith, world::anvil(), VILLAGERS);
+    for i in 0..2 {
+        let at = buildings.spot("inn", "keeper", world::inn(i)).translation;
+        spawner.person(Role::Innkeeper, at, VILLAGERS);
+    }
+    spawner.person(Role::Elder, doors[0], VILLAGERS);
+    let anvil = buildings.spot("smithy", "smith", world::smithy()).translation;
+    spawner.person(Role::Smith, anvil, VILLAGERS);
     let commons = VILLAGE.center + world::COMMONS;
     for (x, z) in [(-7.0, -2.5), (4.0, 4.0)] {
         spawner.person(Role::Guard, on_ground(commons.x + x, commons.y + z), VILLAGERS);
     }
     for i in 0..5 {
-        let door = doors[2 + i % 3];
-        let at = on_ground(door.x + i as f32 * 0.4 - 1.0, door.z + (i / 3) as f32);
+        let door = doors[1 + i];
+        let at = on_ground(door.x, door.z);
         spawner.person(Role::Villager, at, VILLAGERS);
     }
     spawner.person(Role::RunawayLeader, world::ruin_inside(-0.4, 0.2), RUNAWAYS);
@@ -430,7 +436,7 @@ fn think(
                                 away = (p - at).normalize_or_zero() + away * 0.4;
                             }
                             // Don't get pinned against the edge of the map.
-                            if at.xz().length() > 78.0 {
+                            if !terrain::inside(at.xz(), 12.0) {
                                 away -= at.with_y(0.0).normalize() * 1.2;
                             }
                             go = Some((away, 5.2));
@@ -444,7 +450,7 @@ fn think(
                 }
                 Mind::Leave => {
                     let away = player.map_or(Vec3::X, |(_, p)| at - p);
-                    let edge = at.x.abs().max(at.z.abs()) > terrain::WALK_LIMIT - 1.0;
+                    let edge = !terrain::inside(at.xz(), 1.0);
                     if !edge {
                         go = Some((away, 3.4));
                     }

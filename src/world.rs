@@ -3,36 +3,48 @@
 
 use crate::{
     Layer, Life, Screen,
-    buildings::{self, Structure},
+    buildings::Buildings,
     interact::{Choppable, Loot, Mineable, Pickup},
     items::{Item, ItemModels, Station},
     meshes::{self, MeshBuilder, TreeKind},
     story::Story,
-    terrain::{self, CAMP, HALF_SIZE, RUIN, Rng, VILLAGE, on_ground},
-    textures::{self, Materials},
+    terrain::{
+        self, CAMP, CITY, FORSAKEN, INNS, MILLS, RUIN, Rng, START, TALL, VILLAGE, WIDE, on_ground,
+    },
+    textures::{self, GroundMaterial, Materials, WaterMaterial},
 };
 use avian3d::{math::*, prelude::*};
 use bevy::{
     camera::visibility::VisibilityRange,
     light::{
-        Atmosphere, CascadeShadowConfigBuilder, NotShadowCaster, SunDisk,
+        Atmosphere, CascadeShadowConfigBuilder, NotShadowCaster, NotShadowReceiver, SunDisk,
         atmosphere::ScatteringMedium, light_consts::lux,
     },
     prelude::*,
+    tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
 };
-use std::f32::consts::{PI, TAU};
+use std::{
+    collections::HashMap,
+    f32::consts::{PI, TAU},
+};
 
 pub fn plugin(app: &mut App) {
-    app.insert_resource(GlobalAmbientLight::NONE)
-        .add_systems(PreStartup, create_assets)
-        .add_systems(Startup, (spawn_sky, spawn_ground, spawn_grass, build_village, build_outposts))
-        .add_systems(
-            OnEnter(Screen::Menu),
-            (clear_life, (spawn_trees, spawn_rocks, scatter_items, stock_places))
-                .chain()
-                .in_set(WorldReset),
-        )
-        .add_systems(Update, flicker);
+    app.add_plugins((
+        MaterialPlugin::<GroundMaterial>::default(),
+        MaterialPlugin::<WaterMaterial>::default(),
+    ))
+    .insert_resource(GlobalAmbientLight::NONE)
+    .init_resource::<Meadow>()
+    .add_systems(PreStartup, create_assets)
+    .add_systems(Startup, (spawn_sky, spawn_ground, spawn_sea))
+    .add_systems(OnExit(Screen::Loading), (build_village, build_road, build_outposts, build_city))
+    .add_systems(
+        OnEnter(Screen::Menu),
+        (clear_life, (spawn_trees, spawn_rocks, scatter_items, stock_places))
+            .chain()
+            .in_set(WorldReset),
+    )
+    .add_systems(Update, (flicker, turn_sails, grow_grass));
 }
 
 /// When a new playthrough's world is laid out. The story is ready by then.
@@ -68,8 +80,10 @@ fn create_assets(
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut standard: ResMut<Assets<StandardMaterial>>,
+    mut grounds: ResMut<Assets<GroundMaterial>>,
+    mut waters: ResMut<Assets<WaterMaterial>>,
 ) {
-    let materials = textures::create(&mut images, &mut standard);
+    let materials = textures::create(&mut images, &mut standard, &mut grounds, &mut waters);
     commands.insert_resource(ItemModels::new(&mut meshes, &materials));
     let mut rng = Rng::new(7);
     let trees = TreeKind::ALL
@@ -132,46 +146,73 @@ fn spawn_ground(
     materials: Res<Materials>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    let cells = (HALF_SIZE * 2.0) as u32;
-    let row = cells + 1;
-    let mut mesh = MeshBuilder::default();
-    let mut points = Vec::new();
-    let mut triangles = Vec::new();
-    for z in 0..row {
-        for x in 0..row {
-            let (x, z) = (x as f32 - HALF_SIZE, z as f32 - HALF_SIZE);
-            let p = on_ground(x, z);
-            let uv = Vec2::new(x, z) / 2.7;
-            mesh.vertex(p, terrain::normal(x, z), terrain::ground_color(x, z) * 1.25, uv);
-            points.push(p.real());
-        }
-    }
-    for z in 0..cells {
-        for x in 0..cells {
-            let a = z * row + x;
-            for [i, j, k] in [[a, a + row, a + 1], [a + 1, a + row, a + row + 1]] {
-                mesh.triangle(i, j, k);
-                triangles.push([i, j, k]);
-            }
-        }
-    }
+    let row = WIDE as u32 + 1;
+    let spot = |i: usize, j: usize| (i as f32 - WIDE as f32 / 2.0, j as f32 - TALL as f32 / 2.0);
+    let quads = |cols: u32, rows: u32, row: u32| {
+        (0..rows).flat_map(move |j| {
+            (0..cols).flat_map(move |i| {
+                let a = j * row + i;
+                [[a, a + row, a + 1], [a + 1, a + row, a + row + 1]]
+            })
+        })
+    };
+    // One piece to walk on, and many to draw, so that most can be left out.
+    let points = (0..=TALL).flat_map(|j| (0..=WIDE).map(move |i| spot(i, j)));
+    let points = points.map(|(x, z)| on_ground(x, z).real()).collect();
     commands.spawn((
         Name::new("Ground"),
-        Mesh3d(meshes.add(mesh.build())),
-        MeshMaterial3d(materials.ground.clone()),
+        Transform::default(),
+        Visibility::default(),
         RigidBody::Static,
-        Collider::trimesh(points, triangles),
+        Collider::trimesh(points, quads(WIDE as u32, TALL as u32, row).collect()),
+    ));
+    const PIECE: usize = 32;
+    for top in (0..TALL).step_by(PIECE) {
+        for left in (0..WIDE).step_by(PIECE) {
+            let mut mesh = MeshBuilder::default();
+            let (x0, z0) = spot(left, top);
+            for j in 0..=PIECE {
+                for i in 0..=PIECE {
+                    let (x, z) = spot(left + i, top + j);
+                    let p = on_ground(x, z) - Vec3::new(x0, 0.0, z0);
+                    mesh.vertex(p, terrain::normal(x, z), Vec3::ONE, Vec2::new(x, z));
+                }
+            }
+            for [i, j, k] in quads(PIECE as u32, PIECE as u32, PIECE as u32 + 1) {
+                mesh.triangle(i, j, k);
+            }
+            commands.spawn((
+                Name::new("Ground"),
+                Mesh3d(meshes.add(mesh.build())),
+                MeshMaterial3d(materials.ground.clone()),
+                Transform::from_xyz(x0, 0.0, z0),
+            ));
+        }
+    }
+}
+
+fn spawn_sea(mut commands: Commands, materials: Res<Materials>, mut meshes: ResMut<Assets<Mesh>>) {
+    // Reaches past the horizon, but only a little way in under the beach.
+    let (east, west, wide) = (-150.0, -2500.0, 2600.0);
+    let size = Vec2::new(east - west, wide * 2.0);
+    commands.spawn((
+        Name::new("Sea"),
+        Mesh3d(meshes.add(Plane3d::new(Vec3::Y, size / 2.0))),
+        MeshMaterial3d(materials.water.clone()),
+        Transform::from_xyz((east + west) / 2.0, 0.0, 0.0),
+        NotShadowCaster,
+        NotShadowReceiver,
     ));
 }
 
 fn spawn_trees(mut commands: Commands, materials: Res<Materials>, models: Res<Models>) {
     const SPACING: f32 = 5.4;
     let mut rng = Rng::new(7);
-    let steps = (HALF_SIZE * 2.0 / SPACING) as i32;
-    for i in 0..steps {
-        for j in 0..steps {
-            let x = -HALF_SIZE + (i as f32 + rng.range(0.1, 0.9)) * SPACING;
-            let z = -HALF_SIZE + (j as f32 + rng.range(0.1, 0.9)) * SPACING;
+    let (wide, tall) = (WIDE as f32, TALL as f32);
+    for i in 0..(wide / SPACING) as i32 {
+        for j in 0..(tall / SPACING) as i32 {
+            let x = (i as f32 + rng.range(0.1, 0.9)) * SPACING - wide / 2.0;
+            let z = (j as f32 + rng.range(0.1, 0.9)) * SPACING - tall / 2.0;
             if rng.unit() > terrain::forest(x, z) {
                 continue;
             }
@@ -222,16 +263,20 @@ fn spawn_rocks(
 ) {
     let rng = &mut story.rng;
     let mut placed = 0;
-    while placed < 75 {
+    while placed < 170 {
         // The first few are ore, one of them always close to the start.
-        let ore = placed < 18;
-        let reach = if placed == 0 { 20.0 } else { 90.0 };
-        let (x, z) = (rng.range(-reach, reach), rng.range(-reach, reach));
-        let near = Vec2::new(x, z).length() < 7.0;
-        let built = [&VILLAGE, &RUIN, &CAMP].iter().any(|s| s.cover(x, z) > 0.3);
+        let ore = placed < 40;
+        let p = if placed == 0 {
+            START + Vec2::new(rng.range(-20.0, 20.0), rng.range(-20.0, 20.0))
+        } else {
+            Vec2::new(rng.range(-200.0, 236.0), rng.range(-108.0, 108.0))
+        };
+        let (x, z) = (p.x, p.y);
+        let near = p.distance(START) < 7.0;
+        let built = terrain::built(x, z) > 0.3 || terrain::height(x, z) < 0.4;
         // Rock shows through more on the slopes.
         let hilly = placed == 0 || rng.unit() < 0.25 + (1.0 - terrain::normal(x, z).y) * 6.0;
-        if near || built || !hilly || terrain::path_distance(x, z) < 2.5 {
+        if near || built || !hilly || terrain::trodden(x, z) > 0.1 {
             continue;
         }
         placed += 1;
@@ -279,8 +324,8 @@ fn scatter_items(mut commands: Commands, models: Res<ItemModels>, mut story: Res
     let mut scatter = |item: Item, count: usize, fits: &dyn Fn(f32, f32) -> bool| {
         let mut left = count;
         while left > 0 {
-            let (x, z) = (rng.range(-84.0, 84.0), rng.range(-84.0, 84.0));
-            if VILLAGE.cover(x, z) > 0.5 || !fits(x, z) {
+            let (x, z) = (rng.range(-195.0, 236.0), rng.range(-105.0, 105.0));
+            if terrain::built(x, z) > 0.5 || terrain::height(x, z) < 0.5 || !fits(x, z) {
                 continue;
             }
             left -= 1;
@@ -300,140 +345,218 @@ fn scatter_items(mut commands: Commands, models: Res<ItemModels>, mut story: Res
     };
     let wooded = |x: f32, z: f32| terrain::forest(x, z) > 0.4;
     let green = |x: f32, z: f32| terrain::autumn(x, z) < 0.5 && terrain::withered(x, z) < 0.3;
-    scatter(Item::Mushroom, 34, &|x, z| wooded(x, z) && !green(x, z));
-    scatter(Item::Berries, 22, &|x, z| wooded(x, z) && green(x, z));
-    scatter(Item::Herb, 34, &green);
-    scatter(Item::Flower, 34, &|x, z| !wooded(x, z) && green(x, z));
-    scatter(Item::Stone, 45, &|_, _| true);
+    scatter(Item::Mushroom, 75, &|x, z| wooded(x, z) && !green(x, z));
+    scatter(Item::Berries, 50, &|x, z| wooded(x, z) && green(x, z));
+    scatter(Item::Herb, 80, &green);
+    scatter(Item::Flower, 90, &|x, z| !wooded(x, z) && green(x, z));
+    scatter(Item::Stone, 110, &|_, _| true);
 }
 
-fn spawn_grass(
+/// The grass around the camera. There is too much to have all of it at once,
+/// so it is grown as it comes into view, and forgotten afterwards.
+#[derive(Resource, Default)]
+struct Meadow(HashMap<IVec2, Patch>);
+
+enum Patch {
+    Growing(Task<Option<Mesh>>),
+    Grown(Option<Entity>),
+}
+
+const PATCH: f32 = 12.0;
+const GRASS_REACH: f32 = 62.0;
+
+fn grow_grass(
     mut commands: Commands,
+    mut meadow: ResMut<Meadow>,
+    camera: Single<&Transform, With<Camera3d>>,
     materials: Res<Materials>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    const CHUNK: f32 = 12.5;
-    const TUFTS_PER_CHUNK: usize = 1500;
-    let mut rng = Rng::new(99);
-    let chunks = (HALF_SIZE * 2.0 / CHUNK) as i32;
-    for i in 0..chunks {
-        for j in 0..chunks {
-            let corner = Vec2::new(i as f32, j as f32) * CHUNK - HALF_SIZE;
-            let center = corner + CHUNK * 0.5;
-            let level = terrain::height(center.x, center.y);
-            let mut mesh = MeshBuilder::default();
-            for _ in 0..TUFTS_PER_CHUNK {
-                let x = corner.x + rng.unit() * CHUNK;
-                let z = corner.y + rng.unit() * CHUNK;
-                let normal = terrain::normal(x, z);
-                // Grass comes in drifts, and thins out in dead or trodden places.
-                let lush = terrain::fbm(Vec2::new(x, z) / 7.0, 55);
-                let cover = (lush * 2.3 - 0.05)
-                    * (1.0 - 0.55 * terrain::withered(x, z))
-                    * (1.0 - terrain::trodden(x, z)).powi(2);
-                if normal.y < 0.8 || rng.unit() > cover || indoors(x, z) {
-                    continue;
-                }
-                let base = on_ground(x, z) - Vec3::new(center.x, level + 0.03, center.y);
-                let color = terrain::ground_color(x, z);
-                for _ in 0..5 {
-                    let angle = rng.range(0.0, TAU);
-                    let out = Vec3::new(angle.cos(), 0.0, angle.sin());
-                    let root = base + out * rng.range(0.0, 0.14);
-                    let side = Vec3::new(-out.z, 0.0, out.x) * 0.013;
-                    let tall = rng.range(0.14, 0.48) * (0.55 + lush * 0.8);
-                    let tip = root + Vec3::Y * tall + out * tall * rng.range(0.2, 0.8);
-                    // Some blades have dried out.
-                    let dry = if rng.unit() < 0.2 { Vec3::new(1.5, 1.1, 0.8) } else { Vec3::ONE };
-                    let bright = rng.range(1.0, 1.7);
-                    let a = mesh.vertex(root - side, normal, color * 0.6, Vec2::ZERO);
-                    let b = mesh.vertex(root + side, normal, color * 0.6, Vec2::ZERO);
-                    let c = mesh.vertex(tip, normal, color * dry * bright, Vec2::ZERO);
-                    mesh.triangle(a, b, c);
-                }
+    let eye = camera.translation.xz();
+    let center = |cell: IVec2| (cell.as_vec2() + 0.5) * PATCH;
+    let here = (eye / PATCH).floor().as_ivec2();
+    let reach = (GRASS_REACH / PATCH) as i32 + 1;
+    for x in -reach..=reach {
+        for z in -reach..=reach {
+            let cell = here + IVec2::new(x, z);
+            if center(cell).distance(eye) < GRASS_REACH + PATCH && !meadow.0.contains_key(&cell) {
+                let task = AsyncComputeTaskPool::get().spawn(async move { grass(cell) });
+                meadow.0.insert(cell, Patch::Growing(task));
             }
-            if mesh.is_empty() {
-                continue;
-            }
-            commands.spawn((
-                Name::new("Grass"),
-                Mesh3d(meshes.add(mesh.build_plain())),
-                MeshMaterial3d(materials.grass.clone()),
-                Transform::from_xyz(center.x, level, center.y),
-                NotShadowCaster,
-                VisibilityRange { start_margin: 0.0..0.0, end_margin: 50.0..65.0, use_aabb: false },
-            ));
         }
     }
+    meadow.0.retain(|&cell, patch| {
+        let p = center(cell);
+        if p.distance(eye) > GRASS_REACH + PATCH * 3.0 {
+            if let Patch::Grown(Some(entity)) = patch {
+                commands.entity(*entity).despawn();
+            }
+            return false;
+        }
+        if let Patch::Growing(task) = patch
+            && let Some(mesh) = block_on(poll_once(task))
+        {
+            *patch = Patch::Grown(mesh.map(|mesh| {
+                commands
+                    .spawn((
+                        Name::new("Grass"),
+                        Mesh3d(meshes.add(mesh)),
+                        MeshMaterial3d(materials.grass.clone()),
+                        Transform::from_translation(on_ground(p.x, p.y)),
+                        NotShadowCaster,
+                        VisibilityRange {
+                            start_margin: 0.0..0.0,
+                            end_margin: 48.0..GRASS_REACH,
+                            use_aabb: false,
+                        },
+                    ))
+                    .id()
+            }));
+        }
+        true
+    });
 }
 
-struct Plot {
-    /// Position relative to the village centre.
-    at: Vec2,
-    width: f32,
-    depth: f32,
-}
-
-const HOUSES: [Plot; 5] = [
-    Plot { at: Vec2::new(2.0, -15.5), width: 6.6, depth: 5.6 },
-    Plot { at: Vec2::new(-10.5, -11.5), width: 4.8, depth: 4.6 },
-    Plot { at: Vec2::new(15.0, -5.5), width: 5.2, depth: 5.0 },
-    Plot { at: Vec2::new(12.0, 10.5), width: 4.8, depth: 4.8 },
-    Plot { at: Vec2::new(-9.5, 13.0), width: 5.0, depth: 4.4 },
-];
-const SMITHY: Vec2 = Vec2::new(1.5, 14.5);
-/// Where the village gathers around a fire.
-pub const COMMONS: Vec2 = Vec2::new(-3.5, 2.0);
-
-fn in_village(at: Vec2) -> Vec3 {
-    let p = VILLAGE.center + at;
-    on_ground(p.x, p.y)
-}
-
-/// A spot in the village, turned so that +Z faces the middle.
-fn facing_center(at: Vec2) -> Transform {
-    Transform::from_translation(in_village(at))
-        .with_rotation(Quat::from_rotation_y((-at.x).atan2(-at.y)))
-}
-
-/// Whether a point is under one of the village's roofs.
-fn indoors(x: f32, z: f32) -> bool {
-    if !VILLAGE.contains(Vec3::new(x, 0.0, z)) {
-        return false;
+/// One square of grass, always the same for the same place.
+fn grass(cell: IVec2) -> Option<Mesh> {
+    let mut rng = Rng::new(((cell.x as u64) << 32) ^ (cell.y as u32 as u64) ^ 0x6A55);
+    let corner = cell.as_vec2() * PATCH;
+    let middle = on_ground(corner.x + PATCH / 2.0, corner.y + PATCH / 2.0);
+    let mut mesh = MeshBuilder::default();
+    for _ in 0..1700 {
+        let (x, z) = (corner.x + rng.unit() * PATCH, corner.y + rng.unit() * PATCH);
+        let grassy = terrain::grassy(x, z);
+        if rng.unit() > grassy || indoors(x, z) {
+            continue;
+        }
+        let normal = terrain::normal(x, z);
+        let base = on_ground(x, z) - middle - Vec3::Y * 0.03;
+        let color = terrain::grass_color(x, z);
+        for _ in 0..5 {
+            let angle = rng.range(0.0, TAU);
+            let out = Vec3::new(angle.cos(), 0.0, angle.sin());
+            let root = base + out * rng.range(0.0, 0.14);
+            let side = Vec3::new(-out.z, 0.0, out.x) * 0.012;
+            let tall = rng.range(0.12, 0.46) * (0.5 + grassy * 0.7);
+            let tip = root + Vec3::Y * tall + out * tall * rng.range(0.2, 0.8);
+            // Some blades have dried out.
+            let dry = if rng.unit() < 0.2 { Vec3::new(1.5, 1.1, 0.8) } else { Vec3::ONE };
+            let bright = rng.range(0.9, 1.6);
+            let a = mesh.vertex(root - side, normal, color * 0.55, Vec2::ZERO);
+            let b = mesh.vertex(root + side, normal, color * 0.55, Vec2::ZERO);
+            let c = mesh.vertex(tip, normal, color * dry * bright, Vec2::ZERO);
+            mesh.triangle(a, b, c);
+        }
     }
-    let smithy = Plot { at: SMITHY, width: 5.0, depth: 4.2 };
-    HOUSES.iter().chain([&smithy]).any(|plot| {
-        let home = facing_center(plot.at);
-        let p = home.rotation.inverse() * (Vec3::new(x, 0.0, z) - home.translation);
-        p.x.abs() < plot.width / 2.0 + 0.3 && p.z.abs() < plot.depth / 2.0 + 0.3
-    })
+    (!mesh.is_empty()).then(|| mesh.build_plain())
 }
 
-/// Just outside the door of each house. The first is the inn, and the second
-/// is the elder's.
-pub fn doorsteps() -> Vec<Vec3> {
-    let step = |p: &Plot| facing_center(p.at) * Vec3::new(0.0, 0.0, p.depth / 2.0 + 1.6);
-    HOUSES.iter().map(step).collect()
+/// Turned so that +Z, the front of every building, faces this way.
+fn facing(at: Vec2, way: Vec2) -> Transform {
+    Transform::from_translation(on_ground(at.x, at.y))
+        .with_rotation(Quat::from_rotation_y(way.x.atan2(way.y)))
 }
 
-/// Where the smith stands.
-pub fn anvil() -> Vec3 {
-    facing_center(SMITHY) * Vec3::new(0.7, 0.1, 1.0)
+/// The village's homes, relative to its middle. The first is the elder's.
+const COTTAGES: [(&str, Vec2); 6] = [
+    ("cottage2", Vec2::new(-19.0, -12.0)),
+    ("cottage1", Vec2::new(11.0, -16.0)),
+    ("cottage3", Vec2::new(23.0, -10.5)),
+    ("cottage3", Vec2::new(-21.0, 13.0)),
+    ("cottage1", Vec2::new(-5.0, 21.0)),
+    ("cottage2", Vec2::new(22.0, 16.0)),
+];
+const CHURCH: Vec2 = Vec2::new(-3.0, -21.0);
+const SMITHY: Vec2 = Vec2::new(9.5, 14.0);
+/// Where the village gathers around a fire.
+pub const COMMONS: Vec2 = Vec2::new(-6.0, 7.5);
+
+fn in_village(at: Vec2, facing_way: Vec2) -> Transform {
+    facing(VILLAGE.center + at, facing_way)
 }
 
-pub fn chief_seat() -> Vec3 {
-    camp() * Vec3::new(0.0, 0.0, -3.2)
+pub fn cottage(i: usize) -> (&'static str, Transform) {
+    let (model, at) = COTTAGES[i];
+    (model, in_village(at, Vec2::new(0.0, 2.0) - at))
+}
+
+pub fn church() -> Transform {
+    in_village(CHURCH, Vec2::Y)
+}
+
+pub fn smithy() -> Transform {
+    in_village(SMITHY, Vec2::NEG_Y)
+}
+
+pub fn inn(i: usize) -> Transform {
+    facing(INNS[i].center, if i == 0 { Vec2::NEG_Y } else { Vec2::Y })
+}
+
+pub fn mill(i: usize) -> Transform {
+    facing(MILLS[i].center, Vec2::new(-1.0, if i == 0 { 0.7 } else { -0.7 }))
+}
+
+pub fn forsaken(i: usize) -> Transform {
+    facing(FORSAKEN[i].center, if i == 0 { Vec2::Y } else { Vec2::NEG_Y })
+}
+
+pub fn keep() -> Transform {
+    facing(CITY.center + Vec2::new(24.0, 0.0), Vec2::NEG_X)
+}
+
+pub fn gatehouse() -> Transform {
+    facing(CITY.center - Vec2::new(43.0, 0.0), Vec2::NEG_X)
 }
 
 /// The camp, turned so that +Z faces the way in.
-fn camp() -> Transform {
-    let d = Vec2::new(-22.0, 22.0) - CAMP.center;
-    Transform::from_translation(CAMP.ground()).with_rotation(Quat::from_rotation_y(d.x.atan2(d.y)))
+pub fn camp() -> Transform {
+    facing(CAMP.center, Vec2::new(-84.0, 34.0) - CAMP.center)
 }
 
-fn ruin() -> Transform {
-    let d = Vec2::new(-20.0, -12.0) - RUIN.center;
-    Transform::from_translation(RUIN.ground()).with_rotation(Quat::from_rotation_y(d.x.atan2(d.y)))
+pub fn ruin() -> Transform {
+    facing(RUIN.center, Vec2::new(-82.0, -26.0) - RUIN.center)
+}
+
+/// Houses inside the walls: model, position from the middle of the city, and
+/// which way they face.
+fn town() -> impl Iterator<Item = (&'static str, Vec2, Vec2)> {
+    let street = (0..12).map(|i| {
+        let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+        let model = ["town1", "town3", "town2", "town1", "town3", "town2"][(i * 5 / 2) % 6];
+        (model, Vec2::new(-29.0 + (i / 2) as f32 * 6.3, side * 8.2), Vec2::new(0.0, -side))
+    });
+    let lanes = (0..10).map(|i| {
+        let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+        let model = ["town2", "town3", "town1"][(i * 7 / 2) % 3];
+        (model, Vec2::new(-20.0 + (i / 2) as f32 * 7.2, side * 24.5), Vec2::new(0.0, -side))
+    });
+    street.chain(lanes)
+}
+
+/// Whether a point is under a roof, where no grass grows.
+fn indoors(x: f32, z: f32) -> bool {
+    let p = Vec3::new(x, 0.0, z);
+    let under = |home: Transform, wide: f32, deep: f32| {
+        let q = home.rotation.inverse() * (p - home.translation.with_y(0.0));
+        q.x.abs() < wide / 2.0 && q.z.abs() < deep / 2.0
+    };
+    if VILLAGE.contains(p) {
+        return (0..COTTAGES.len()).any(|i| under(cottage(i).1, 6.4, 6.0))
+            || under(smithy(), 5.8, 4.8)
+            || under(church(), 6.4, 10.8);
+    }
+    INNS.iter().enumerate().any(|(i, s)| s.contains(p) && under(inn(i), 9.6, 7.8))
+        || FORSAKEN.iter().enumerate().any(|(i, s)| s.contains(p) && under(forsaken(i), 6.0, 5.4))
+        || CITY.contains(p) && under(keep(), 17.0, 19.0)
+}
+
+/// Just outside the door of each home in the village.
+pub fn doorsteps() -> Vec<Vec3> {
+    (0..COTTAGES.len()).map(|i| cottage(i).1 * Vec3::new(0.0, 0.0, 4.4)).collect()
+}
+
+pub fn chief_seat() -> Vec3 {
+    camp() * Vec3::new(0.0, 0.0, -3.4)
 }
 
 pub fn ruin_inside(x: f32, z: f32) -> Vec3 {
@@ -486,168 +609,297 @@ fn flicker(
     }
 }
 
+/// The sails of a mill.
+#[derive(Component)]
+struct Sails;
+
+fn turn_sails(mut sails: Query<&mut Transform, With<Sails>>, time: Res<Time>) {
+    for mut sail in &mut sails {
+        // The wind comes and goes.
+        let wind = 0.45 + 0.18 * (time.elapsed_secs() * 0.13).sin();
+        sail.rotate_local_z(wind * time.delta_secs());
+    }
+}
+
+/// What is needed to put up buildings.
+struct Builder<'a, 'w, 's> {
+    commands: Commands<'w, 's>,
+    buildings: &'a Buildings,
+    models: &'a Models,
+    materials: &'a Materials,
+}
+
+impl Builder<'_, '_, '_> {
+    fn put(&mut self, model: &str, title: &'static str, at: Transform) -> Entity {
+        self.buildings.put(&mut self.commands, self.materials, model, title, at)
+    }
+
+    fn fire(&mut self, at: Vec3, scale: f32, station: Station) {
+        fire(&mut self.commands, self.models, self.materials, at, scale, station);
+    }
+
+    /// A fire at one of a building's marked places.
+    fn hearth(&mut self, model: &str, spot: &str, at: Transform, scale: f32, station: Station) {
+        let at = self.buildings.spot(model, spot, at).translation;
+        self.fire(at, scale, station);
+    }
+
+    fn campfire(&mut self, at: Vec3) {
+        self.put("fire_pit", "Fire Pit", Transform::from_translation(at));
+        self.fire(at + Vec3::Y * 0.08, 1.0, Station::Fire);
+    }
+}
+
 fn build_village(
-    mut commands: Commands,
+    commands: Commands,
+    buildings: Res<Buildings>,
+    materials: Res<Materials>,
+    models: Res<Models>,
+) {
+    let mut b = Builder { commands, buildings: &buildings, models: &models, materials: &materials };
+    let mut rng = Rng::new(31);
+    let north = Vec2::NEG_Y;
+    for i in 0..COTTAGES.len() {
+        let (model, at) = cottage(i);
+        b.put(model, if i == 0 { "Elder's House" } else { "Cottage" }, at);
+        b.hearth(model, "hearth", at, 0.55, Station::Fire);
+    }
+    b.put("church", "Church", church());
+    b.put("smithy", "Smithy", smithy());
+    b.hearth("smithy", "forge", smithy(), 0.7, Station::Forge);
+    b.put("well", "Well", in_village(Vec2::new(2.0, -7.0), Vec2::new(0.4, 1.0)));
+    b.put("shrine", "Stone Cross", in_village(Vec2::new(-10.0, -7.0), Vec2::Y));
+    b.put("stall", "Stall", in_village(Vec2::new(9.0, -6.0), Vec2::new(-0.2, 1.0)));
+    b.put("cart", "Cart", in_village(Vec2::new(-14.5, 5.5), Vec2::new(0.7, 1.0)));
+    b.put("cart", "Cart", in_village(Vec2::new(17.0, -3.5), Vec2::new(1.0, 0.2)));
+    b.campfire(in_village(COMMONS, north).translation);
+    for (angle, r) in [(0.4f32, 1.9), (2.3, 2.0), (4.4, 1.9)] {
+        let out = Vec2::from_angle(angle);
+        b.put("log_seat", "Log", in_village(COMMONS + out * r, out));
+    }
+    for (x, z) in [(17.5, 4.5), (20.8, 5.6), (-15.5, -2.5), (-27.0, 4.5)] {
+        b.put("hay", "Hay", in_village(Vec2::new(x, z), Vec2::from_angle(x * z)));
+    }
+    for (x, z) in [
+        (14.0, 12.5),
+        (14.6, 13.3),
+        (-14.6, -8.4),
+        (6.8, -17.3),
+        (6.2, -16.6),
+        (-9.0, 18.0),
+        (26.2, 13.4),
+        (12.2, -5.6),
+    ] {
+        b.put("barrel", "Barrel", in_village(Vec2::new(x, z), Vec2::from_angle(x)));
+    }
+    for (x, z) in
+        [(-15.6, -8.0), (15.6, -13.4), (11.0, -3.8), (14.9, 16.5), (-1.0, 18.3), (-16.4, 14.8)]
+    {
+        let turn = Vec2::from_angle(rng.range(0.0, TAU));
+        b.put("crate", "Crate", in_village(Vec2::new(x, z), turn));
+    }
+    // Woven fences around the outside, open where the road runs through and
+    // towards the sea.
+    for i in 0..76 {
+        let angle = i as f32 / 76.0 * TAU;
+        let out = Vec2::from_angle(angle);
+        let road = out.y.abs() < 0.17;
+        let shore = out.x < -0.5 && out.y > -0.2;
+        if !road && !shore && i % 19 != 7 {
+            b.put("hurdle", "Fence", in_village(out * 29.5, out));
+        }
+    }
+    b.put("signpost", "Signpost", facing(Vec2::new(-131.0, 7.5), Vec2::new(-0.3, 1.0)));
+
+    // The landing stage, and boats drawn up on the beach.
+    let shore = |z: f32| {
+        let steps = (0..160).map(|i| -180.0 - i as f32 * 0.25);
+        steps.into_iter().find(|&x| terrain::height(x, z) < 0.25).unwrap_or(-205.0)
+    };
+    let x = shore(14.0);
+    let mut jetty = facing(Vec2::new(x, 14.0), Vec2::NEG_X);
+    jetty.translation.y = 0.35;
+    b.put("jetty", "Jetty", jetty);
+    for (z, turn, roll) in [(22.0f32, 0.3f32, 0.24), (27.5, -0.2, -0.2), (-3.0, 0.15, 0.26)] {
+        let mut boat = facing(Vec2::new(shore(z) + 3.2, z), Vec2::new(-1.0, turn));
+        boat.rotation *= Quat::from_rotation_x(0.08) * Quat::from_rotation_z(roll);
+        b.put("boat", "Fishing Boat", boat);
+    }
+}
+
+fn build_road(
+    commands: Commands,
+    buildings: Res<Buildings>,
     materials: Res<Materials>,
     models: Res<Models>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    let mut rng = Rng::new(31);
-    let mut put = |structure: Structure, name, at: Transform| {
-        structure.spawn(&mut commands, &mut meshes, &materials, name, at);
-    };
-    for (i, plot) in HOUSES.iter().enumerate() {
-        let name = ["Inn", "Elder's House", "House", "House", "House"][i];
-        put(buildings::house(plot.width, plot.depth, &mut rng), name, facing_center(plot.at));
-    }
-    put(buildings::smithy(&mut rng), "Smithy", facing_center(SMITHY));
-    put(buildings::well(), "Well", Transform::from_translation(in_village(Vec2::new(5.0, 1.0))));
-    put(
-        buildings::cart(),
-        "Cart",
-        Transform::from_translation(in_village(Vec2::new(-14.5, 5.5)))
-            .with_rotation(Quat::from_rotation_y(0.7)),
-    );
-    put(buildings::fire_pit(), "Fire Pit", Transform::from_translation(in_village(COMMONS)));
-    for (angle, r) in [(0.4f32, 2.2), (2.3, 2.3), (4.4, 2.2)] {
-        let at = in_village(COMMONS + Vec2::from_angle(angle) * r);
-        let turn = Quat::from_rotation_y(PI / 2.0 - angle);
-        put(buildings::log_seat(), "Log", Transform::from_translation(at).with_rotation(turn));
-    }
-    for (x, z) in [(17.5, 3.5), (18.0, 6.2), (-15.5, -4.0)] {
-        put(buildings::hay(), "Hay", Transform::from_translation(in_village(Vec2::new(x, z))));
-    }
-    for (x, z) in
-        [(6.3, -13.0), (7.1, -13.4), (6.9, -12.4), (-2.6, 15.8), (15.2, 7.2), (-6.9, 10.6)]
-    {
-        put(
-            buildings::barrel(),
-            "Barrel",
-            Transform::from_translation(in_village(Vec2::new(x, z))),
-        );
-    }
-    for (x, z, size) in [
-        (-2.7, -12.7, 0.7),
-        (-3.5, -12.6, 0.55),
-        (12.3, -9.0, 0.7),
-        (4.9, 14.2, 0.6),
-        (-13.0, 4.0, 0.6),
-    ] {
-        let turn = Quat::from_rotation_y(rng.range(0.0, 1.5));
-        put(
-            buildings::crate_box(size),
-            "Crate",
-            Transform::from_translation(in_village(Vec2::new(x, z))).with_rotation(turn),
-        );
-    }
-    // A fence around the outside, broken where the path comes in.
-    for i in 0..20 {
-        let angle = i as f32 / 20.0 * TAU;
-        if (angle - PI).abs() < 0.35 || i % 7 == 3 {
-            continue;
+    let mut b = Builder { commands, buildings: &buildings, models: &models, materials: &materials };
+    let candle = meshes.add(meshes::flames());
+    for i in 0..2 {
+        let at = inn(i);
+        b.put("inn", ["The Forest Inn", "The Meadow Inn"][i], at);
+        b.hearth("inn", "hearth", at, 0.8, Station::Fire);
+        for table in ["table0", "table1"] {
+            let top = buildings.spot("inn", table, at) * Vec3::new(0.0, 0.0, 0.1);
+            b.commands.spawn((
+                Name::new("Candle"),
+                Flicker(top.x),
+                Mesh3d(candle.clone()),
+                MeshMaterial3d(materials.fire.clone()),
+                Transform::from_translation(top).with_scale(Vec3::splat(0.12)),
+                NotShadowCaster,
+                children![(
+                    PointLight {
+                        color: Color::srgb(1.0, 0.62, 0.30),
+                        intensity: 900_000.0,
+                        range: 8.0,
+                        ..default()
+                    },
+                    Transform::from_xyz(0.0, 6.0, 0.0),
+                )],
+            ));
         }
-        let at = in_village(Vec2::from_angle(angle) * 21.5);
-        let turn = Quat::from_rotation_y(PI / 2.0 - angle);
-        put(
-            buildings::fence(6.4, &mut rng),
-            "Fence",
-            Transform::from_translation(at).with_rotation(turn),
-        );
+        for (x, z) in [(3.5, 5.0), (4.2, 5.3), (-3.6, 5.1)] {
+            b.put("barrel", "Barrel", at * Transform::from_xyz(x, 0.0, z));
+        }
+        b.put("cart", "Cart", at * Transform::from_xyz(-7.4, 0.0, 2.0));
+        b.put("hay", "Hay", at * Transform::from_xyz(7.6, 0.0, -1.5));
+
+        let at = mill(i);
+        b.put("mill", "Windmill", at);
+        let sails = b.put("sails", "Sails", buildings.spot("mill", "sails", at));
+        b.commands.entity(sails).insert(Sails);
+
+        b.put("abandoned", "Forsaken House", forsaken(i));
     }
-    // A candle on every table.
-    for plot in &HOUSES {
-        let table = buildings::house_table(plot.width) + Vec3::new(0.2, 0.0, 0.62);
-        commands.spawn((
-            Name::new("Candle"),
-            Flicker(plot.at.x),
-            Mesh3d(models.flames.clone()),
-            MeshMaterial3d(materials.fire.clone()),
-            Transform::from_translation(facing_center(plot.at) * table)
-                .with_scale(Vec3::splat(0.12)),
-            NotShadowCaster,
-            children![(
-                PointLight {
-                    color: Color::srgb(1.0, 0.62, 0.30),
-                    intensity: 900_000.0,
-                    range: 7.0,
-                    ..default()
-                },
-                Transform::from_xyz(-3.0, 7.0, 0.0),
-            )],
-        ));
-    }
-    fire(&mut commands, &models, &materials, in_village(COMMONS), 1.1, Station::Fire);
-    fire(
-        &mut commands,
-        &models,
-        &materials,
-        facing_center(SMITHY) * buildings::SMITHY_FIRE,
-        0.9,
-        Station::Forge,
-    );
+    b.put("shrine", "Stone Cross", facing(Vec2::new(-38.0, -13.5), Vec2::Y));
+    b.put("signpost", "Signpost", facing(Vec2::new(-88.0, 7.0), Vec2::new(0.4, 1.0)));
+    b.put("signpost", "Signpost", facing(Vec2::new(72.0, 5.5), Vec2::new(0.0, 1.0)));
 }
 
 fn build_outposts(
-    mut commands: Commands,
+    commands: Commands,
+    buildings: Res<Buildings>,
     materials: Res<Materials>,
     models: Res<Models>,
-    mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    let mut rng = Rng::new(57);
-    let mut put = |structure: Structure, name, at: Transform| {
-        structure.spawn(&mut commands, &mut meshes, &materials, name, at);
-    };
-    put(buildings::ruin(&mut rng), "Old Ruin", ruin());
-    put(buildings::fire_pit(), "Fire Pit", Transform::from_translation(ruin_inside(0.8, 0.8)));
+    let mut b = Builder { commands, buildings: &buildings, models: &models, materials: &materials };
+    b.put("ruin", "Old Chapel", ruin());
+    b.campfire(buildings.spot("ruin", "fire", ruin()).translation);
 
     let camp = camp();
-    put(buildings::fire_pit(), "Fire Pit", camp);
+    b.campfire(camp.translation);
     for angle in [-2.0f32, -PI, 2.0] {
         // Tents open towards the fire.
-        let at = Vec3::new(angle.sin(), 0.0, angle.cos()) * 6.3;
-        let local =
-            Transform::from_translation(at).with_rotation(Quat::from_rotation_y(angle + PI));
-        put(buildings::tent(&mut rng), "Tent", camp * local);
+        let at = Vec3::new(angle.sin(), 0.0, angle.cos()) * 6.6;
+        let turn = Quat::from_rotation_y(angle + PI);
+        b.put("tent", "Tent", camp * Transform::from_translation(at).with_rotation(turn));
     }
-    for i in 2..15 {
-        let angle = i as f32 / 16.0 * TAU;
-        let at = Vec3::new(angle.sin(), 0.0, angle.cos()) * 10.3;
-        let local = Transform::from_translation(at).with_rotation(Quat::from_rotation_y(angle));
-        put(buildings::palisade(4.15, &mut rng), "Palisade", camp * local);
+    for i in 2..17 {
+        let angle = i as f32 / 18.0 * TAU;
+        let at = Vec3::new(angle.sin(), 0.0, angle.cos()) * 11.4;
+        let turn = Quat::from_rotation_y(angle);
+        b.put("stakes", "Palisade", camp * Transform::from_translation(at).with_rotation(turn));
     }
     for (x, z) in [(3.1, 3.4), (3.9, 3.0)] {
-        let at = camp * Transform::from_xyz(x, 0.0, z);
-        put(buildings::barrel(), "Barrel", at);
+        b.put("barrel", "Barrel", camp * Transform::from_xyz(x, 0.0, z));
     }
+    b.put("crate", "Crate", camp * Transform::from_xyz(-4.4, 0.0, 3.0));
     let seat = Transform::from_xyz(-2.1, 0.0, 0.3).with_rotation(Quat::from_rotation_y(1.5));
-    put(buildings::log_seat(), "Log", camp * seat);
-    fire(&mut commands, &models, &materials, ruin_inside(0.8, 0.8), 0.7, Station::Fire);
-    fire(&mut commands, &models, &materials, camp.translation, 1.2, Station::Fire);
+    b.put("log_seat", "Log", camp * seat);
 }
 
-/// Fills tables, crates and chests.
+fn build_city(
+    commands: Commands,
+    buildings: Res<Buildings>,
+    materials: Res<Materials>,
+    models: Res<Models>,
+) {
+    let mut b = Builder { commands, buildings: &buildings, models: &models, materials: &materials };
+    b.put("gatehouse", "City Gate", gatehouse());
+    // The wall runs from one side of the gate round to the other.
+    const LENGTHS: usize = 26;
+    let start = PI + 0.165;
+    let each = (TAU - 0.33) / LENGTHS as f32;
+    for i in 0..LENGTHS {
+        let out = Vec2::from_angle(start + (i as f32 + 0.5) * each);
+        let mut at = facing(CITY.center + out * 42.7, out);
+        at.scale.x = 43.0 * 2.0 * (each / 2.0).tan() / 10.0;
+        b.put("city_wall", "City Wall", at);
+        if i % 4 == 3 && i + 1 < LENGTHS {
+            let out = Vec2::from_angle(start + (i + 1) as f32 * each);
+            b.put("tower", "Tower", facing(CITY.center + out * 43.0, out));
+        }
+    }
+    for (model, at, way) in town() {
+        b.put(model, "Town House", facing(CITY.center + at, way));
+    }
+    let keep = keep();
+    b.put("keep", "The King's Keep", keep);
+    for spot in ["fire0", "fire1"] {
+        b.hearth("keep", spot, keep, 0.75, Station::Fire);
+    }
+    let square = |x: f32, z: f32, way: Vec2| facing(CITY.center + Vec2::new(x, z), way);
+    b.put("shrine", "Stone Cross", square(9.5, 0.0, Vec2::NEG_X));
+    b.put("well", "Well", square(8.5, 13.5, Vec2::X));
+    for (x, z, way) in [
+        (9.0, -7.5, Vec2::Y),
+        (9.0, 7.5, Vec2::NEG_Y),
+        (-24.0, 16.2, Vec2::NEG_Y),
+        (-2.0, -16.2, Vec2::Y),
+    ] {
+        b.put("stall", "Stall", square(x, z, way));
+    }
+    for (x, z) in [(-36.5, 6.5), (-36.0, 7.4), (8.0, -14.0), (13.0, 15.0), (12.3, 15.4)] {
+        b.put("barrel", "Barrel", square(x, z, Vec2::X));
+    }
+    for (x, z) in [(-35.4, 6.3), (12.5, -13.5), (6.0, 15.5)] {
+        b.put("crate", "Crate", square(x, z, Vec2::new(1.0, x)));
+    }
+    b.put("cart", "Cart", square(-34.0, -8.0, Vec2::new(0.3, 1.0)));
+    b.put("hay", "Hay", square(-31.0, 17.5, Vec2::X));
+}
+
+/// Fills tables, shelves and chests.
 fn stock_places(
     mut commands: Commands,
     models: Res<ItemModels>,
     materials: Res<Materials>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    buildings: Res<Buildings>,
     mut story: ResMut<Story>,
 ) {
     let mut items = Vec::new();
-    for plot in &HOUSES {
-        let home = facing_center(plot.at);
-        let table = buildings::house_table(plot.width);
-        for z in [-0.45, -0.1, 0.35] {
-            let item =
-                [Item::Mug, Item::Bread, Item::Apple, Item::Pot, Item::Stew, Item::Mug, Item::Coin]
-                    [story.rng.index(7)];
-            items.push((item, home * (table + Vec3::Z * z)));
+    let mut lay = |rng: &mut Rng, model: &str, spot: &str, at: Transform, things: &[Item]| {
+        let top = buildings.spot(model, spot, at);
+        for (i, z) in [-0.45, -0.1, 0.35].into_iter().enumerate() {
+            let item = if things.len() == 3 { things[i] } else { things[rng.index(things.len())] };
+            items.push((item, top * Vec3::new(rng.range(-0.12, 0.12), 0.0, z)));
         }
+    };
+    let supper =
+        [Item::Mug, Item::Bread, Item::Apple, Item::Pot, Item::Stew, Item::Mug, Item::Coin];
+    let rng = &mut story.rng;
+    for i in 0..COTTAGES.len() {
+        let (model, at) = cottage(i);
+        lay(rng, model, "table", at, &supper);
     }
-    let smithy = facing_center(SMITHY);
-    for (z, item) in [(-0.4, Item::IronIngot), (0.0, Item::Mug), (0.35, Item::IronOre)] {
-        items.push((item, smithy * (buildings::SMITHY_TABLE + Vec3::Z * z)));
+    for i in 0..2 {
+        for spot in ["table0", "table1", "counter"] {
+            lay(rng, "inn", spot, inn(i), &supper);
+        }
+        lay(
+            rng,
+            "abandoned",
+            "table",
+            forsaken(i),
+            &[Item::Mug, Item::Pot, Item::Mushroom, Item::Coin],
+        );
     }
+    for spot in ["table0", "table1"] {
+        lay(rng, "keep", spot, keep(), &supper);
+    }
+    lay(rng, "smithy", "table", smithy(), &[Item::IronIngot, Item::Mug, Item::IronOre]);
     for (item, at) in items {
         spawn_item(&mut commands, &models, item, Transform::from_translation(at));
     }
@@ -656,16 +908,15 @@ fn stock_places(
     let relic = story.relic;
     let gold = 40 + story.rng.index(50) as u32;
     let old = [(Item::Dagger, 1), (Item::IronIngot, 2), (Item::Bandage, 3)][story.rng.index(3)];
+    let camp_chest =
+        camp() * Transform::from_xyz(1.9, 0.0, -4.6).with_rotation(Quat::from_rotation_y(-0.3));
+    let old_chest = buildings.spot("ruin", "chest", ruin());
     let chests = [
-        (
-            "Bandits' Chest",
-            camp() * Transform::from_xyz(1.7, 0.0, -4.6).with_rotation(Quat::from_rotation_y(-0.3)),
-            vec![(relic, 1), (Item::Coin, gold)],
-        ),
-        ("Old Chest", ruin() * Transform::from_xyz(3.4, 0.0, -2.5), vec![old, (Item::Coin, 12)]),
+        ("Bandits' Chest", camp_chest, vec![(relic, 1), (Item::Coin, gold)]),
+        ("Old Chest", old_chest, vec![old, (Item::Coin, 12)]),
     ];
     for (name, at, things) in chests {
-        let chest = buildings::chest().spawn(&mut commands, &mut meshes, &materials, name, at);
+        let chest = buildings.put(&mut commands, &materials, "chest", name, at);
         commands.entity(chest).insert((Life, Loot(things)));
     }
 }

@@ -189,8 +189,8 @@ fn begin(
         &mut meshes,
         &materials,
         &identity.look,
-        terrain::on_ground(0.0, 0.0),
-        -PI / 2.0,
+        terrain::on_ground(terrain::START.x, terrain::START.y),
+        PI / 2.0,
         inventory.equipped,
     );
     commands.entity(player).insert((
@@ -222,7 +222,7 @@ fn begin(
         "I am {}. The road ends near a village called {village}. They say its elder, {elder}, is looking for someone who isn't afraid of the woods.",
         identity.name
     ));
-    notices.push(format!("The path east leads to {village}"));
+    notices.push(format!("The road west leads to {village}"));
 }
 
 fn grab_cursor(
