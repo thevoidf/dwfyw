@@ -18,6 +18,8 @@ const JUMP_SPEED: f32 = 5.6;
 const GRAVITY: f32 = 16.0;
 /// Ground steeper than this (as the Y of its normal) can't be stood on.
 const MIN_GROUND_NORMAL: f32 = 0.6;
+/// The highest edge that can be walked onto. Lower than a bench.
+const STEP_HEIGHT: f32 = 0.34;
 /// The point in a swing, 0..1, when the weapon connects.
 const SWING_IMPACT: f32 = 0.45;
 
@@ -565,6 +567,39 @@ fn swing(
     }
 }
 
+/// How far up the next step is, for someone with their feet at `feet` who walks
+/// towards `way`. `slope` is the normal of the ground they stand on, or nothing
+/// if they are on the edge of a step already.
+fn step_ahead(
+    space: &SpatialQuery,
+    solid: &SpatialQueryFilter,
+    feet: Vec3,
+    way: Dir3,
+    slope: Option<Vec3>,
+) -> Option<f32> {
+    let reach = RADIUS + 0.1;
+    let knee = feet + Vec3::Y * (STEP_HEIGHT + 0.01);
+    let mut way = way;
+    if let Some(wall) = space.cast_ray(knee.real(), way, reach, true, solid) {
+        // Past a door jamb the way goes on alongside it.
+        way = Dir3::new(way.reject_from(wall.normal.f32()).with_y(0.0)).ok()?;
+        if space.cast_ray(knee.real(), way, reach, true, solid).is_some() {
+            return None;
+        }
+    }
+    let hit = space.cast_ray(
+        (knee + way * reach).real(),
+        Dir3::NEG_Y,
+        STEP_HEIGHT + 0.05,
+        true,
+        solid,
+    )?;
+    let rise = STEP_HEIGHT + 0.01 - hit.distance;
+    // Ground that just keeps sloping up is not a step.
+    let least = slope.map_or(-0.04, |n| 0.04 - n.xz().dot(way.xz()) / n.y * reach);
+    (hit.normal.y > 0.9 && rise > least).then_some(rise)
+}
+
 fn walk(
     mut people: Query<(&mut Character, &mut Transform, &mut LinearVelocity, &Collider)>,
     mover: MoveAndSlide,
@@ -591,19 +626,27 @@ fn walk(
             })
             .flatten()
             .filter(|hit| hit.normal1.y > MIN_GROUND_NORMAL);
-        person.grounded = ground.is_some();
+        let step = Dir3::new(wish.with_y(0.0))
+            .ok()
+            .filter(|_| ground.is_some() || person.grounded)
+            .and_then(|way| {
+                let feet = transform.translation - Vec3::Y * (HEIGHT * 0.5);
+                step_ahead(&space, &solid, feet, way, ground.map(|hit| hit.normal1))
+            });
+        person.grounded = ground.is_some() || step.is_some();
 
         let flat = Vec3::new(velocity.x, 0.0, velocity.z);
-        if let Some(hit) = ground {
+        if jump && person.grounded {
+            velocity.0 = flat.lerp(wish, 1.0 - (-12.0 * dt).exp()).with_y(JUMP_SPEED);
+            person.grounded = false;
+        } else if let Some(rise) = step {
             let flat = flat.lerp(wish, 1.0 - (-12.0 * dt).exp());
-            if jump {
-                velocity.0 = flat.with_y(JUMP_SPEED);
-                person.grounded = false;
-            } else {
-                // Follow the slope, pressing lightly into it so that walking
-                // downhill doesn't turn into a series of small hops.
-                velocity.0 = flat.reject_from_normalized(hit.normal1) - hit.normal1;
-            }
+            velocity.0 = flat.with_y((rise / dt.max(0.001)).clamp(0.0, 2.6));
+        } else if let Some(hit) = ground {
+            let flat = flat.lerp(wish, 1.0 - (-12.0 * dt).exp());
+            // Follow the slope, pressing lightly into it so that walking
+            // downhill doesn't turn into a series of small hops.
+            velocity.0 = flat.reject_from_normalized(hit.normal1) - hit.normal1;
         } else {
             // A little steering in the air.
             let flat = flat.lerp(wish, 1.0 - (-2.0 * dt).exp());

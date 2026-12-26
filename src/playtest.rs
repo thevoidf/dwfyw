@@ -70,6 +70,7 @@ pub fn plugin(dir: PathBuf, scenario: &str) -> impl Plugin {
         "events" => events(&mut script),
         "arms" => arms(&mut script),
         "sounds" => sounds(&mut script),
+        "doors" => doors(&mut script),
         "views" => views(&mut script),
         _ => panic!("unknown scenario {scenario}"),
     }
@@ -862,6 +863,69 @@ fn arms(s: &mut Script) {
         let crimes = h.story.crimes;
         h.check(crimes == 1, format!("the innkeeper saw it ({crimes} crimes)"));
     });
+}
+
+/// Walks into every kind of building the way people do: not quite in the
+/// middle, and not quite straight, without correcting anything.
+fn doors(s: &mut Script) {
+    // How far the front wall is from the middle of each building.
+    for (name, home, front) in [
+        ("cottage1", world::cottage(1).1, 2.5),
+        ("cottage2", world::cottage(0).1, 2.8),
+        ("cottage3", world::cottage(2).1, 2.4),
+        ("church", world::church(), 5.0),
+        ("inn", world::inn(0), 3.6),
+        ("inn2", world::inn(1), 3.6),
+        ("keep", world::keep(), 8.5),
+    ] {
+        s.once(|h| h.test.count = 0);
+        s.once(move |h| {
+            let from = home * Vec3::new(0.0, 0.0, front + 3.5);
+            h.put(on_ground(from.x, from.z));
+            h.aim(home * Vec3::new(0.0, 1.2, front));
+        });
+        s.wait(0.6);
+        s.shot(name);
+        let tries = [
+            (0.0, 0.0),
+            (0.3, 0.0),
+            (-0.45, 0.0),
+            (0.0, 30.0),
+            (0.3, 30.0),
+            (-0.45, 30.0),
+            (0.3, -30.0),
+        ];
+        for (aside, angle) in tries {
+            let way = Quat::from_rotation_y(f32::to_radians(angle)) * Vec3::NEG_Z;
+            let door = Vec3::new(aside, 0.0, front);
+            s.once(move |h| {
+                let from = home * (door - way * 2.4);
+                h.put(on_ground(from.x, from.z));
+                let (_, mut body, ..) = h.player.single_mut().unwrap();
+                body.face(home.rotation * way);
+            });
+            s.until(move |h, t| {
+                // Every frame, as all keys are let go when the window loses focus.
+                h.keys.press(KeyCode::KeyW);
+                let at = home.rotation.inverse() * (h.at() - home.translation);
+                let inside = at.z < front - 0.8;
+                if inside {
+                    h.test.count += 1;
+                } else if t > 2.2 {
+                    println!("  {name}: {aside} aside at {angle} degrees got stuck at {at:.2}");
+                }
+                inside || t > 2.2
+            });
+            s.once(|h| h.keys.release(KeyCode::KeyW));
+        }
+        s.once(move |h| {
+            let ok = h.test.count;
+            h.check(
+                ok == tries.len() as u32,
+                format!("{name}: in at once {ok} of {} times", tries.len()),
+            );
+        });
+    }
 }
 
 /// Walks through different places and checks what can be heard.

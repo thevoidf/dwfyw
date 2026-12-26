@@ -164,7 +164,7 @@ def cottage(name, seed, width, depth, tall=2.35, pitch=0.90, lime=LIME, preview=
     """One room under thatch, the door in the middle of the front."""
     k = Kit(seed)
     w, d = width / 2, depth / 2
-    base, floor, door = 0.42, 0.12, 0.55
+    base, floor, door = 0.42, 0.12, 0.66
     footing(k, w, d, base, [(-door - 0.1, door + 0.1)])
     ground_floor(k, w - 0.1, d + 0.15, floor)
     steps(k, 0, -d - 0.2, 0.2, 1.5)
@@ -176,7 +176,7 @@ def cottage(name, seed, width, depth, tall=2.35, pitch=0.90, lime=LIME, preview=
         window(k, a, b, side[0], side[1], base + side[2], base + side[3])
     framed_wall(k, (w, d), (-w, d), base, high, lime=lime)
     # The door stands open against the wall inside.
-    k.planks((door - 0.10, -d + 0.62, floor + 1.02), 1.02, 1.98, math.pi / 2 - 0.12, 0.055)
+    k.planks((door - 0.10, -d + 0.73, floor + 1.02), 1.24, 1.98, math.pi / 2 - 0.12, 0.055)
     peak = high + w * math.tan(pitch)
     for y in (-d, d):
         frame_gable(k, w, y, high, peak, lime)
@@ -206,7 +206,7 @@ def inn(name, preview):
     k = Kit(20)
     w, d, floor = 4.6, 3.6, 0.22
     mid, high = 3.05, 5.55
-    door = 0.65
+    door = 0.76
     front = [(w - door, w + door, 0.72, 0.7 + 2.35), (1.0, 2.0, 1.75, 2.75), (2 * w - 2.0, 2 * w - 1.0, 1.75, 2.75)]
     k.wall("rubble", (-w, -d), (w, -d), -0.5, mid, 0.5, front, bulge=0.04)
     sides = [(1.6, 2.5, 1.75, 2.7), (4.7, 5.6, 1.75, 2.7)]
@@ -218,14 +218,16 @@ def inn(name, preview):
     for h in front[1:]:
         window(k, (-w, -d), (w, -d), h[0], h[1], -0.5 + h[2], -0.5 + h[3], bars=4)
         k.block("oak", (-w + (h[0] + h[1]) / 2, -d, -0.5 + h[3] + 0.1), (1.35, 0.58, 0.2), 0, k.tone(0.85))
-    k.block("oak", (0, -d, 2.62), (1.8, 0.6, 0.24), 0, k.tone(0.85))
+    k.block("oak", (0, -d, 2.62), (2.0, 0.6, 0.24), 0, k.tone(0.85))
     for sx in (-1, 1):
         for sy in (-1, 1):
             k.quoins(sx * (w + 0.25), sy * (d + 0.25), -0.5, mid, sx, sy)
         k.beam([(sx * (door + 0.02), -d, floor), (sx * (door + 0.02), -d, 2.55)], 0.14, 0.52, up=(0, 1, 0))
     ground_floor(k, w - 0.2, d + 0.2, floor, "ashlar", (0.7, 0.62, 0.5))
     steps(k, 0, -d - 0.25, floor + 0.02, 1.8)
-    k.planks((door - 0.08, -d + 0.86, floor + 1.12), 1.2, 2.2, math.pi / 2 - 0.1, 0.06)
+    # The road in front lies lower.
+    k.block("ashlar", (0, -d - 0.92, -0.17), (2.1, 0.5, 0.4), 0, k.tone(0.8), rough=0.02, bevel=0.03, solid=True)
+    k.planks((door - 0.08, -d + 0.97, floor + 1.12), 1.42, 2.2, math.pi / 2 - 0.1, 0.06)
     # Upper floor, standing out over the front on the ends of its joists.
     jut = 0.55
     for x in np.linspace(-w + 0.1, w - 0.1, 12):

@@ -17,7 +17,7 @@ it, point that out. Do not edit it unless asked.
 - Scripted playthrough: `cargo run --features dev -- --playtest DIR SCENARIO`.
   Plays by itself, saves screenshots to DIR, and exits with an error if a step
   fails. Scenarios: `gather`, `village`, `fight`, `story`, `events`, `arms`
-  (arms, magic, the king, stealing), `sounds`, and `views` (scenery and frame
+  (arms, magic, the king, stealing), `sounds`, `doors`, and `views` (scenery and frame
   times; run it alone). The others can run three at a time.
   Look at the screenshots after visual changes. Keep it updated as the game grows.
   Keep its windows in view: pictures can come out black otherwise.
