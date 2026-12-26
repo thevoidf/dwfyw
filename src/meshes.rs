@@ -1,29 +1,51 @@
-//! Models built in code. Colour is stored per vertex (linear RGB), so
-//! everything can share one plain white material.
+//! Models built in code. Colour is stored per vertex (linear RGB) and gets
+//! multiplied by the texture of whichever material the mesh is drawn with.
 
-use crate::terrain::Rng;
+use crate::terrain::{Rng, fbm};
 use bevy::{
     asset::RenderAssetUsages, mesh::Indices, prelude::*, render::render_resource::PrimitiveTopology,
 };
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
-const BARK: Vec3 = Vec3::new(0.095, 0.060, 0.038);
-const DEAD_BARK: Vec3 = Vec3::new(0.150, 0.130, 0.110);
-const CUT_WOOD: Vec3 = Vec3::new(0.480, 0.300, 0.140);
+const BARK: Vec3 = Vec3::new(0.175, 0.125, 0.085);
+const DEAD_BARK: Vec3 = Vec3::new(0.260, 0.235, 0.205);
+const CUT_WOOD: Vec3 = Vec3::new(0.520, 0.350, 0.190);
+pub const TIMBER: Vec3 = Vec3::new(0.200, 0.130, 0.080);
+pub const IRON: Vec3 = Vec3::new(0.190, 0.190, 0.198);
+pub const ROCK: Vec3 = Vec3::new(0.270, 0.260, 0.240);
+
+/// One cross-section of a `loft`.
+#[derive(Clone, Copy)]
+pub struct Ring {
+    pub center: Vec3,
+    /// Half-widths along X and Z.
+    pub radii: Vec2,
+    pub color: Vec3,
+}
+
+pub fn ring(y: f32, z: f32, rx: f32, rz: f32, color: Vec3) -> Ring {
+    Ring { center: Vec3::new(0.0, y, z), radii: Vec2::new(rx, rz), color }
+}
 
 #[derive(Default)]
 pub struct MeshBuilder {
-    positions: Vec<[f32; 3]>,
-    normals: Vec<[f32; 3]>,
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
     colors: Vec<[f32; 4]>,
+    uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
 }
 
 impl MeshBuilder {
-    pub fn vertex(&mut self, position: Vec3, normal: Vec3, color: Vec3) -> u32 {
-        self.positions.push(position.into());
-        self.normals.push(normal.into());
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    pub fn vertex(&mut self, position: Vec3, normal: Vec3, color: Vec3, uv: Vec2) -> u32 {
+        self.positions.push(position);
+        self.normals.push(normal);
         self.colors.push(color.extend(1.0).into());
+        self.uvs.push(uv.into());
         self.positions.len() as u32 - 1
     }
 
@@ -31,129 +53,183 @@ impl MeshBuilder {
         self.indices.extend([a, b, c]);
     }
 
-    pub fn build(self) -> Mesh {
+    /// Without tangents, for materials that have no normal map.
+    pub fn build_plain(self) -> Mesh {
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs)
             .with_inserted_indices(Indices::U32(self.indices))
     }
 
-    /// A tapered cylinder without end caps.
-    fn tube(&mut self, from: Vec3, to: Vec3, r0: f32, r1: f32, sides: u32, color: Vec3) {
-        let (u, v) = (to - from).normalize().any_orthonormal_pair();
-        let first = self.positions.len() as u32;
-        for i in 0..sides {
-            let angle = i as f32 / sides as f32 * TAU;
-            let out = u * angle.cos() + v * angle.sin();
-            // Alternate shading gives bark a rough, ridged look.
-            let shade = if i % 2 == 0 { 1.15 } else { 0.8 };
-            self.vertex(from + out * r0, out, color * shade * 0.8);
-            self.vertex(to + out * r1, out, color * shade);
+    pub fn build(self) -> Mesh {
+        let mut mesh = self.build_plain();
+        mesh.generate_tangents().expect("mesh should have UVs and normals");
+        mesh
+    }
+
+    /// Recomputes smooth normals for everything from vertex `first` onwards.
+    /// `columns` is the number of vertices per ring, whose first and last
+    /// coincide.
+    fn smooth(&mut self, first: usize, first_index: usize, columns: usize) {
+        for n in &mut self.normals[first..] {
+            *n = Vec3::ZERO;
         }
-        for i in 0..sides {
-            let (a, b) = (first + i * 2, first + (i + 1) % sides * 2);
-            self.triangle(a, b, a + 1);
-            self.triangle(a + 1, b, b + 1);
+        for t in self.indices[first_index..].chunks(3) {
+            let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
+            let n = (self.positions[b] - self.positions[a])
+                .cross(self.positions[c] - self.positions[a]);
+            for i in [a, b, c] {
+                self.normals[i] += n;
+            }
+        }
+        for row in self.normals[first..].chunks_mut(columns) {
+            let seam = row[0] + row[row.len() - 1];
+            row[0] = seam;
+            *row.last_mut().unwrap() = seam;
+            for n in row {
+                *n = n.normalize_or(Vec3::Y);
+            }
         }
     }
 
+    /// Joins elliptical rings, listed from bottom to top, into a closed solid.
+    pub fn loft(&mut self, rings: &[Ring], sides: u32) {
+        let (first, first_index) = (self.positions.len(), self.indices.len());
+        let columns = sides + 1;
+        let mut closed = rings.to_vec();
+        // Collapsed end rings act as caps.
+        closed.insert(0, Ring { radii: Vec2::splat(0.0005), ..rings[0] });
+        closed.push(Ring { radii: Vec2::splat(0.0005), ..rings[rings.len() - 1] });
+        for r in &closed {
+            for i in 0..columns {
+                let angle = i as f32 / sides as f32 * TAU;
+                let out = Vec3::new(angle.cos() * r.radii.x, 0.0, -angle.sin() * r.radii.y);
+                let uv = Vec2::new(i as f32 / sides as f32, r.center.y * 1.2);
+                self.vertex(r.center + out, Vec3::ZERO, r.color, uv);
+            }
+        }
+        for j in 0..closed.len() as u32 - 1 {
+            for i in 0..sides {
+                let a = first as u32 + j * columns + i;
+                self.triangle(a, a + 1, a + columns);
+                self.triangle(a + columns, a + 1, a + columns + 1);
+            }
+        }
+        self.smooth(first, first_index, columns as usize);
+    }
+
+    pub fn ellipsoid(&mut self, center: Vec3, radii: Vec3, color: Vec3) {
+        let rings: Vec<Ring> = (1..8)
+            .map(|i| {
+                let a = i as f32 / 8.0 * PI;
+                Ring {
+                    center: center - Vec3::Y * a.cos() * radii.y,
+                    radii: Vec2::new(radii.x, radii.z) * a.sin(),
+                    color,
+                }
+            })
+            .collect();
+        self.loft(&rings, 12);
+    }
+
     /// A limb through several points, with no gaps where it bends.
-    fn limb(&mut self, points: &[Vec3], radii: &[f32], sides: u32, color: Vec3) {
+    pub fn limb(&mut self, points: &[Vec3], radii: &[f32], sides: u32, color: Vec3) {
         let first = self.positions.len() as u32;
         let last = points.len() - 1;
+        let columns = sides + 1;
         let mut u = (points[1] - points[0]).any_orthogonal_vector();
+        let mut length = 0.0;
         for (i, (&point, &radius)) in points.iter().zip(radii).enumerate() {
             let along = (points[(i + 1).min(last)] - points[i.saturating_sub(1)]).normalize();
             // Carry the same reference direction along, so the limb doesn't twist.
             u = u.reject_from_normalized(along).normalize();
             let v = along.cross(u);
-            for side in 0..sides {
-                let angle = side as f32 / sides as f32 * TAU;
-                let out = u * angle.cos() + v * angle.sin();
-                // Alternate shading gives bark a rough, ridged look.
-                let shade = if side % 2 == 0 { 1.15 } else { 0.75 };
-                self.vertex(point + out * radius, out, color * shade);
+            if i > 0 {
+                length += point.distance(points[i - 1]);
+            }
+            for side in 0..columns {
+                let t = side as f32 / sides as f32;
+                let out = u * (t * TAU).cos() + v * (t * TAU).sin();
+                self.vertex(point + out * radius, out, color, Vec2::new(t, length * 0.45));
             }
         }
         for ring in 0..last as u32 {
             for side in 0..sides {
-                let a = first + ring * sides + side;
-                let b = first + ring * sides + (side + 1) % sides;
-                self.triangle(a, b, a + sides);
-                self.triangle(a + sides, b, b + sides);
+                let a = first + ring * columns + side;
+                self.triangle(a, a + 1, a + columns);
+                self.triangle(a + columns, a + 1, a + columns + 1);
             }
         }
     }
 
-    fn disc(&mut self, center: Vec3, normal: Vec3, radius: f32, sides: u32, color: Vec3) {
+    pub fn disc(&mut self, center: Vec3, normal: Vec3, radius: f32, sides: u32, color: Vec3) {
         let (u, v) = normal.any_orthonormal_pair();
-        let middle = self.vertex(center, normal, color * 0.75);
+        let middle = self.vertex(center, normal, color * 0.7, Vec2::splat(0.5));
         for i in 0..sides {
-            let angle = i as f32 / sides as f32 * TAU;
-            let p = center + (u * angle.cos() + v * angle.sin()) * radius;
-            self.vertex(p, normal, color);
+            let p = Vec2::from_angle(i as f32 / sides as f32 * TAU);
+            let at = center + (u * p.x + v * p.y) * radius;
+            self.vertex(at, normal, color, p * 0.3 + 0.5);
         }
         for i in 0..sides {
             self.triangle(middle, middle + 1 + i, middle + 1 + (i + 1) % sides);
         }
     }
 
-    /// One leaf: a small diamond, lit as though it were part of a round canopy.
-    fn leaf(
-        &mut self,
-        center: Vec3,
-        along: Vec3,
-        light: Vec3,
-        size: f32,
-        color: Vec3,
-        rng: &mut Rng,
-    ) {
-        let side = along.cross(rng.direction()).normalize_or(Vec3::X) * size * 0.5;
-        let along = along * size;
-        let a = self.vertex(center - along, light, color * 0.8);
-        let b = self.vertex(center + side, light, color);
-        let c = self.vertex(center + along, light, color * 1.15);
-        let d = self.vertex(center - side, light, color);
-        self.triangle(a, b, c);
-        self.triangle(a, c, d);
-    }
-
-    fn leaf_cluster(
-        &mut self,
-        center: Vec3,
-        radii: Vec3,
-        count: usize,
-        palette: &[Vec3],
-        rng: &mut Rng,
-    ) {
-        for _ in 0..count {
-            let out = rng.direction();
-            let depth = rng.range(0.55, 1.0);
-            let p = center + out * radii * depth;
-            let along = (rng.direction() + Vec3::NEG_Y * 0.4).normalize_or(Vec3::NEG_Y);
-            // Darker inside and underneath, which reads as soft self-shadowing.
-            let shade = (0.35 + 0.65 * depth) * (0.75 + 0.25 * out.y);
-            let color = palette[rng.index(palette.len())] * shade * rng.range(0.8, 1.2);
-            let light = (out + Vec3::Y * 0.35).normalize();
-            self.leaf(p, along, light, rng.range(0.13, 0.22), color, rng);
-        }
-    }
-
-    /// A rounded low-poly box, used for the character and tools.
-    fn block(&mut self, center: Vec3, size: Vec3, color: Vec3) {
-        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+    /// A box. Texture scale follows its real size, with the grain along the
+    /// longest side of each face.
+    pub fn block(&mut self, center: Vec3, size: Vec3, rotation: Quat, color: Vec3) {
+        for (axis, a, b) in [(Vec3::X, 1, 2), (Vec3::Y, 0, 2), (Vec3::Z, 0, 1)] {
             for normal in [axis, -axis] {
-                let u = normal.any_orthonormal_vector();
-                let v = normal.cross(u);
-                let corner = |s: f32, t: f32| center + (normal + u * s + v * t) * size * 0.5;
-                let first = self.vertex(corner(-1.0, -1.0), normal, color);
-                self.vertex(corner(1.0, -1.0), normal, color);
-                self.vertex(corner(1.0, 1.0), normal, color);
-                self.vertex(corner(-1.0, 1.0), normal, color);
+                let (long, short) = if size[a] >= size[b] { (a, b) } else { (b, a) };
+                let u = Vec3::AXES[long];
+                let mut v = Vec3::AXES[short];
+                if u.cross(v).dot(normal) < 0.0 {
+                    v = -v;
+                }
+                let first = self.positions.len() as u32;
+                for (s, t) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                    let local = (normal + u * s + v * t) * size * 0.5;
+                    let uv = Vec2::new(local.dot(u), local.dot(v)) * 0.55
+                        + Vec2::new(center.x + center.y, center.z) * 0.37;
+                    self.vertex(center + rotation * local, rotation * normal, color, uv);
+                }
                 self.triangle(first, first + 1, first + 2);
                 self.triangle(first, first + 2, first + 3);
             }
+        }
+    }
+
+    /// A flat square of foliage, lit by `light` so that a crown shades as a whole.
+    fn card(&mut self, base: Vec3, along: Vec3, across: Vec3, light: Vec3, color: Vec3) {
+        let first = self.positions.len() as u32;
+        for (s, t) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            let p = base + along * s + across * (t - 0.5);
+            self.vertex(p, light, color * (0.75 + 0.35 * s), Vec2::new(s, t));
+        }
+        self.triangle(first, first + 1, first + 2);
+        self.triangle(first, first + 2, first + 3);
+    }
+
+    fn crown(&mut self, center: Vec3, radii: Vec3, cards: usize, palette: &[Vec3], rng: &mut Rng) {
+        for _ in 0..cards {
+            let out = rng.direction();
+            let depth = rng.range(0.35, 1.0);
+            let size = rng.range(0.75, 1.15);
+            let along = (rng.direction() + out * 0.7).normalize_or(Vec3::Y);
+            let across = along.cross(rng.direction()).normalize_or(Vec3::X) * size;
+            // Darker inside and underneath, which reads as soft self-shadowing.
+            let shade = (0.45 + 0.55 * depth) * (0.78 + 0.22 * out.y) * rng.range(0.8, 1.2);
+            let color = palette[rng.index(palette.len())] * shade;
+            let light = (out + Vec3::Y * 0.45).normalize();
+            self.card(
+                center + out * radii * depth - along * size * 0.5,
+                along * size,
+                across,
+                light,
+                color,
+            );
         }
     }
 }
@@ -173,27 +249,29 @@ impl TreeKind {
         match self {
             Self::Pine => "Pine",
             Self::Oak => "Oak",
-            Self::Maple => "Autumn Maple",
+            Self::Maple => "Maple",
             Self::Withered => "Withered Tree",
         }
     }
 
     fn palette(self) -> &'static [Vec3] {
         const PINE: &[Vec3] = &[
-            Vec3::new(0.030, 0.085, 0.035),
-            Vec3::new(0.045, 0.110, 0.040),
-            Vec3::new(0.060, 0.120, 0.035),
+            Vec3::new(0.060, 0.115, 0.055),
+            Vec3::new(0.080, 0.135, 0.055),
+            Vec3::new(0.095, 0.130, 0.060),
         ];
         const OAK: &[Vec3] = &[
-            Vec3::new(0.100, 0.230, 0.030),
-            Vec3::new(0.140, 0.270, 0.040),
-            Vec3::new(0.190, 0.290, 0.045),
+            Vec3::new(0.150, 0.240, 0.050),
+            Vec3::new(0.190, 0.265, 0.060),
+            Vec3::new(0.240, 0.270, 0.065),
+            Vec3::new(0.300, 0.270, 0.070),
         ];
         const MAPLE: &[Vec3] = &[
-            Vec3::new(0.620, 0.150, 0.020),
-            Vec3::new(0.700, 0.270, 0.025),
-            Vec3::new(0.480, 0.065, 0.020),
-            Vec3::new(0.720, 0.400, 0.040),
+            Vec3::new(0.560, 0.180, 0.045),
+            Vec3::new(0.620, 0.290, 0.060),
+            Vec3::new(0.420, 0.095, 0.040),
+            Vec3::new(0.600, 0.380, 0.090),
+            Vec3::new(0.330, 0.190, 0.080),
         ];
         match self {
             Self::Pine => PINE,
@@ -204,173 +282,230 @@ impl TreeKind {
     }
 }
 
-/// Builds a tree with its base at the origin. Returns the mesh and its height.
-pub fn tree(kind: TreeKind, rng: &mut Rng) -> (Mesh, f32) {
-    let mut m = MeshBuilder::default();
+pub struct TreeModel {
+    pub wood: Mesh,
+    pub leaves: Option<Mesh>,
+    pub height: f32,
+}
+
+/// Builds a tree with its base at the origin.
+pub fn tree(kind: TreeKind, rng: &mut Rng) -> TreeModel {
+    let mut wood = MeshBuilder::default();
+    let mut leaves = MeshBuilder::default();
     let height = match kind {
-        TreeKind::Pine => rng.range(8.0, 11.0),
-        TreeKind::Withered => rng.range(4.5, 6.5),
-        _ => rng.range(5.5, 7.5),
+        TreeKind::Pine => rng.range(11.0, 16.0),
+        TreeKind::Withered => rng.range(6.0, 9.0),
+        _ => rng.range(8.0, 11.0),
     };
     let bark = if kind == TreeKind::Withered { DEAD_BARK } else { BARK };
+    let trunk_height = if kind == TreeKind::Pine { height * 0.97 } else { height * 0.68 };
+    let radius = |t: f32| 0.29 * (1.0 - t).powf(0.75) + 0.03;
 
-    // Trunk: a few segments that wander slightly.
-    let segments = 5;
-    let trunk_height = if kind == TreeKind::Pine { height * 0.95 } else { height * 0.72 };
-    let girth = if kind == TreeKind::Withered { 0.21 } else { 0.27 };
-    let radius = |t: f32| girth * (1.0 - t).powf(0.8) + 0.03;
-    let mut trunk = vec![Vec3::NEG_Y * 0.4];
+    let segments = 7;
+    let bend = if kind == TreeKind::Pine { 0.05 } else { 0.20 };
+    let mut trunk = vec![Vec3::NEG_Y * 0.5, Vec3::Y * 0.35];
+    let mut radii = vec![0.50, 0.32];
     for i in 1..=segments {
-        let bend = if kind == TreeKind::Pine { 0.04 } else { 0.18 };
-        let last = trunk[i - 1];
+        let t = i as f32 / segments as f32;
+        let last = trunk[trunk.len() - 1];
         trunk.push(Vec3::new(
             last.x + rng.range(-bend, bend),
-            trunk_height * i as f32 / segments as f32,
+            0.35 + (trunk_height - 0.35) * t,
             last.z + rng.range(-bend, bend),
         ));
+        radii.push(radius(t));
     }
-    let mut radii: Vec<f32> = (0..=segments).map(|i| radius(i as f32 / segments as f32)).collect();
-    // The roots flare out a little.
-    radii[0] *= 1.35;
-    m.limb(&trunk, &radii, 10, bark);
+    wood.limb(&trunk, &radii, 11, bark);
     let on_trunk = |t: f32| {
-        let s = t.clamp(0.0, 0.999) * segments as f32;
+        let s = 1.0 + t.clamp(0.0, 0.999) * segments as f32;
         trunk[s as usize].lerp(trunk[s as usize + 1], s.fract())
     };
 
     match kind {
         TreeKind::Pine => {
-            // Drooping tiers of needles.
-            let count = 2100;
-            for i in 0..count {
-                let t = (i as f32 / count as f32).powf(1.35);
-                let tier = (t * 11.0).fract();
-                let y = 1.3 + t * (height - 1.3);
-                let reach = (1.0 - t) * 2.1 * (1.0 - 0.45 * tier) + 0.08;
-                let angle = rng.range(0.0, TAU);
-                let out = Vec3::new(angle.cos(), 0.0, angle.sin());
-                let distance = reach * rng.range(0.3, 1.0).sqrt();
-                let stem = on_trunk(y / trunk_height).with_y(y - distance * 0.35);
-                let along = (out + Vec3::NEG_Y * 0.5 + rng.direction() * 0.35).normalize();
-                let color = kind.palette()[rng.index(3)] * (0.45 + 0.75 * distance / reach);
-                let light = (out + Vec3::Y * 0.6).normalize();
-                m.leaf(stem + out * distance, along, light, rng.range(0.18, 0.30), color, rng);
-            }
-        }
-        TreeKind::Withered => {
-            for i in 0..11 {
-                let t = 0.35 + 0.62 * i as f32 / 10.0;
-                let angle = i as f32 * 2.4 + rng.range(-0.4, 0.4);
+            let tiers = 17;
+            for tier in 0..tiers {
+                let t = 0.13 + 0.86 * tier as f32 / (tiers - 1) as f32;
+                let reach = (1.0 - t).powf(0.8) * 3.1 + 0.35;
                 let start = on_trunk(t);
-                let out = Vec3::new(angle.cos(), rng.range(0.4, 1.0), angle.sin()).normalize();
-                let length = rng.range(0.9, 1.9) * (1.25 - t * 0.6);
-                let elbow = start + out * length * 0.55;
-                let end = elbow + (out + rng.direction() * 0.6).normalize() * length * 0.6;
-                let r = radius(t) * 0.5;
-                m.limb(&[start, elbow, end], &[r, r * 0.6, 0.008], 6, bark);
-                for _ in 0..2 {
-                    let from = elbow.lerp(end, rng.range(0.1, 0.6));
-                    let to = from + (out + rng.direction() * 0.9).normalize() * length * 0.35;
-                    m.tube(from, to, r * 0.3, 0.005, 3, bark);
+                let turn = rng.range(0.0, TAU);
+                // The lowest branches are often dead stubs.
+                let bare = tier < 3 && rng.unit() < 0.6;
+                for i in 0..6 {
+                    let angle = turn + i as f32 / 6.0 * TAU + rng.range(-0.3, 0.3);
+                    let out =
+                        Vec3::new(angle.cos(), rng.range(-0.38, -0.12), angle.sin()).normalize();
+                    let length = reach * rng.range(0.75, 1.1);
+                    if bare || i % 2 == 0 {
+                        let end = start + out * length * 0.6;
+                        wood.limb(&[start, end], &[radius(t) * 0.22 + 0.01, 0.006], 4, bark);
+                    }
+                    if bare {
+                        continue;
+                    }
+                    let side = Vec3::new(-angle.sin(), 0.0, angle.cos());
+                    let light = (out + Vec3::Y * 0.9).normalize();
+                    for tilt in [-0.45f32, 0.45] {
+                        let across = (side * tilt.cos() + Vec3::Y * tilt.sin()) * length * 0.72;
+                        let color = kind.palette()[rng.index(3)] * rng.range(0.75, 1.2);
+                        leaves.card(start, out * length, across, light, color);
+                    }
                 }
             }
         }
+        TreeKind::Withered => {
+            for i in 0..12 {
+                let t = 0.32 + 0.66 * i as f32 / 11.0;
+                branch(
+                    &mut wood,
+                    on_trunk(t),
+                    i as f32 * 2.4 + rng.range(-0.4, 0.4),
+                    1.6 - t * 0.8,
+                    radius(t) * 0.5,
+                    bark,
+                    3,
+                    rng,
+                );
+            }
+        }
         TreeKind::Oak | TreeKind::Maple => {
-            m.leaf_cluster(
-                on_trunk(1.0) + Vec3::Y * 0.5,
-                Vec3::new(1.5, 1.2, 1.5),
-                520,
+            leaves.crown(
+                on_trunk(1.0) + Vec3::Y * 0.6,
+                Vec3::new(1.5, 1.3, 1.5),
+                60,
                 kind.palette(),
                 rng,
             );
-            for i in 0..7 {
-                let t = 0.5 + 0.07 * i as f32;
-                let angle = i as f32 * 2.4 + rng.range(-0.3, 0.3);
+            for i in 0..9 {
+                let t = 0.42 + 0.06 * i as f32;
+                let angle = i as f32 * 2.4 + rng.range(-0.4, 0.4);
                 let start = on_trunk(t);
-                let out = Vec3::new(angle.cos(), rng.range(0.35, 0.75), angle.sin()).normalize();
-                let end = start + out * rng.range(1.2, 1.9);
-                m.tube(start, end, radius(t) * 0.55, 0.03, 6, bark);
-                let r = rng.range(0.85, 1.25);
-                m.leaf_cluster(end, Vec3::new(r, r * 0.75, r), 300, kind.palette(), rng);
+                let out = Vec3::new(angle.cos(), rng.range(0.35, 0.9), angle.sin()).normalize();
+                let length = rng.range(1.5, 2.8);
+                let elbow = start + out * length * 0.5 + rng.direction() * 0.15;
+                let end = elbow + (out + Vec3::Y * 0.4).normalize() * length * 0.5;
+                let r = radius(t) * 0.5;
+                wood.limb(&[start, elbow, end], &[r, r * 0.65, 0.02], 6, bark);
+                let size = rng.range(0.85, 1.3);
+                leaves.crown(end, Vec3::new(size, size * 0.8, size), 34, kind.palette(), rng);
             }
         }
     }
-    (m.build(), height)
+    TreeModel {
+        wood: wood.build(),
+        leaves: (!leaves.is_empty()).then(|| leaves.build_plain()),
+        height,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn branch(
+    m: &mut MeshBuilder,
+    start: Vec3,
+    angle: f32,
+    length: f32,
+    r: f32,
+    color: Vec3,
+    depth: u32,
+    rng: &mut Rng,
+) {
+    let out = Vec3::new(angle.cos(), rng.range(0.25, 0.9), angle.sin()).normalize();
+    let elbow = start + out * length * 0.5;
+    let end = elbow + (out + rng.direction() * 0.7).normalize() * length * 0.55;
+    m.limb(&[start, elbow, end], &[r, r * 0.6, 0.006], 5, color);
+    if depth > 1 {
+        for _ in 0..2 {
+            let from = elbow.lerp(end, rng.range(0.0, 0.6));
+            branch(
+                m,
+                from,
+                angle + rng.range(-1.2, 1.2),
+                length * 0.5,
+                r * 0.42,
+                color,
+                depth - 1,
+                rng,
+            );
+        }
+    }
 }
 
 pub fn stump() -> Mesh {
     let mut m = MeshBuilder::default();
-    m.tube(Vec3::NEG_Y * 0.4, Vec3::Y * 0.38, 0.42, 0.30, 10, BARK);
-    m.disc(Vec3::Y * 0.38, Vec3::Y, 0.30, 10, CUT_WOOD);
+    m.limb(&[Vec3::NEG_Y * 0.5, Vec3::Y * 0.1, Vec3::Y * 0.42], &[0.52, 0.37, 0.31], 11, BARK);
+    m.disc(Vec3::Y * 0.42, Vec3::Y, 0.31, 11, CUT_WOOD * 1.3);
     m.build()
 }
 
 pub const LOG_LENGTH: f32 = 0.9;
-pub const LOG_RADIUS: f32 = 0.15;
+pub const LOG_RADIUS: f32 = 0.13;
 
 /// A log lying along Y, matching a cylinder collider.
 pub fn log() -> Mesh {
     let mut m = MeshBuilder::default();
     let end = Vec3::Y * LOG_LENGTH * 0.5;
-    m.tube(-end, end, LOG_RADIUS, LOG_RADIUS, 10, BARK);
-    m.disc(end, Vec3::Y, LOG_RADIUS, 10, CUT_WOOD);
-    m.disc(-end, Vec3::NEG_Y, LOG_RADIUS, 10, CUT_WOOD);
+    m.limb(&[-end, end], &[LOG_RADIUS, LOG_RADIUS * 0.94], 9, BARK);
+    m.disc(end, Vec3::Y, LOG_RADIUS * 0.94, 9, CUT_WOOD * 1.3);
+    m.disc(-end, Vec3::NEG_Y, LOG_RADIUS, 9, CUT_WOOD * 1.3);
     m.build()
 }
 
-/// An axe held at the origin, with the handle along Y and the blade facing -Z.
-pub fn axe() -> Mesh {
+/// A weathered lump of rock about 1 m in radius. `vein` colours part of it.
+pub fn rock(seed: u32, vein: Option<Vec3>) -> Mesh {
     let mut m = MeshBuilder::default();
-    let wood = Vec3::new(0.150, 0.085, 0.042);
-    let iron = Vec3::new(0.085, 0.088, 0.095);
-    m.tube(Vec3::NEG_Y * 0.18, Vec3::Y * 0.52, 0.020, 0.017, 8, wood);
-    m.block(Vec3::new(0.0, 0.46, 0.0), Vec3::new(0.042, 0.075, 0.075), iron);
-    // Blade: a wedge that widens towards its sharp edge.
-    let (back, front, y) = (-0.03, -0.18, 0.46);
-    for side in [1.0, -1.0] {
-        let n = Vec3::new(side, 0.0, -0.15).normalize();
-        let a = m.vertex(Vec3::new(0.022 * side, y + 0.045, back), n, iron);
-        let b = m.vertex(Vec3::new(0.022 * side, y - 0.045, back), n, iron);
-        let c = m.vertex(Vec3::new(0.0, y - 0.11, front), n, iron * 2.2);
-        let d = m.vertex(Vec3::new(0.0, y + 0.08, front), n, iron * 2.2);
-        m.triangle(a, b, c);
-        m.triangle(a, c, d);
+    let (rows, sides) = (11u32, 16u32);
+    let mut rng = Rng::new(seed as u64);
+    // Slice planes off a sphere, for broad broken faces.
+    let cuts: Vec<(Vec3, f32)> = (0..12).map(|_| (rng.direction(), rng.range(0.62, 0.9))).collect();
+    for j in 0..=rows {
+        let polar = j as f32 / rows as f32 * PI;
+        for i in 0..=sides {
+            let angle = (i % sides) as f32 / sides as f32 * TAU;
+            let dir =
+                Vec3::new(polar.sin() * angle.cos(), -polar.cos(), -polar.sin() * angle.sin());
+            let mut r: f32 = 1.0;
+            for (n, d) in &cuts {
+                let facing = dir.dot(*n);
+                if facing > 0.0 {
+                    r = r.min(d / facing);
+                }
+            }
+            let flat = Vec2::new(dir.x + dir.y * 0.7, dir.z - dir.y * 0.4);
+            r *= 0.94 + 0.14 * fbm(flat * 2.5 + 40.0, seed);
+            let mut color = ROCK * (0.75 + 0.5 * fbm(flat * 1.8 + 9.0, seed + 5));
+            if let Some(vein) = vein
+                && fbm(flat * 3.2 + 70.0, seed + 8) > 0.53
+            {
+                color = vein;
+            }
+            m.vertex(
+                dir * r,
+                dir,
+                color,
+                Vec2::new(i as f32 / sides as f32 * 2.0, j as f32 / rows as f32),
+            );
+        }
     }
+    for j in 0..rows {
+        for i in 0..sides {
+            let a = j * (sides + 1) + i;
+            m.triangle(a, a + 1, a + sides + 1);
+            m.triangle(a + sides + 1, a + 1, a + sides + 2);
+        }
+    }
+    m.smooth(0, 0, sides as usize + 1);
     m.build()
 }
 
-/// The player's body parts. Limbs hang down from a pivot at their origin.
-pub struct BodyMeshes {
-    pub torso: Mesh,
-    pub arm: Mesh,
-    pub leg: Mesh,
-}
-
-pub fn body() -> BodyMeshes {
-    let skin = Vec3::new(0.520, 0.300, 0.190);
-    let hair = Vec3::new(0.060, 0.032, 0.018);
-    let tunic = Vec3::new(0.090, 0.120, 0.075);
-    let leather = Vec3::new(0.130, 0.068, 0.033);
-    let trousers = Vec3::new(0.085, 0.070, 0.055);
-
-    let mut torso = MeshBuilder::default();
-    torso.block(Vec3::new(0.0, 0.30, 0.0), Vec3::new(0.42, 0.56, 0.24), tunic);
-    torso.block(Vec3::new(0.0, -0.05, 0.0), Vec3::new(0.44, 0.20, 0.26), tunic * 0.8);
-    torso.block(Vec3::new(0.0, 0.06, 0.0), Vec3::new(0.45, 0.07, 0.27), leather);
-    torso.block(Vec3::new(0.0, 0.62, 0.0), Vec3::new(0.11, 0.10, 0.11), skin);
-    torso.block(Vec3::new(0.0, 0.77, 0.0), Vec3::new(0.21, 0.25, 0.23), skin);
-    torso.block(Vec3::new(0.0, 0.88, 0.02), Vec3::new(0.24, 0.08, 0.26), hair);
-    torso.block(Vec3::new(0.0, 0.78, 0.10), Vec3::new(0.24, 0.22, 0.09), hair);
-
-    let mut arm = MeshBuilder::default();
-    arm.block(Vec3::new(0.0, -0.13, 0.0), Vec3::new(0.14, 0.32, 0.15), tunic * 1.15);
-    arm.block(Vec3::new(0.0, -0.41, 0.0), Vec3::new(0.11, 0.26, 0.12), leather);
-    arm.block(Vec3::new(0.0, -0.58, 0.0), Vec3::new(0.09, 0.10, 0.10), skin);
-
-    let mut leg = MeshBuilder::default();
-    leg.block(Vec3::new(0.0, -0.26, 0.0), Vec3::new(0.17, 0.52, 0.18), trousers);
-    leg.block(Vec3::new(0.0, -0.66, 0.0), Vec3::new(0.18, 0.34, 0.19), leather);
-    leg.block(Vec3::new(0.0, -0.79, -0.05), Vec3::new(0.18, 0.08, 0.28), leather * 0.8);
-
-    BodyMeshes { torso: torso.build(), arm: arm.build(), leg: leg.build() }
+pub fn flames() -> Mesh {
+    let mut m = MeshBuilder::default();
+    let mut rng = Rng::new(12);
+    for i in 0..7 {
+        let around = Vec2::from_angle(i as f32 * 0.9) * if i == 0 { 0.0 } else { 0.16 };
+        let base = Vec3::new(around.x, 0.05, around.y);
+        let tall = rng.range(0.3, 0.6) * if i == 0 { 1.4 } else { 1.0 };
+        let lean = Vec3::new(rng.range(-0.08, 0.08), tall, rng.range(-0.08, 0.08));
+        m.limb(&[base, base + lean * 0.35, base + lean], &[0.06, 0.085, 0.004], 6, Vec3::ONE);
+    }
+    m.build_plain()
 }

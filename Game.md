@@ -10,6 +10,7 @@ some old building who got inhabited by runaways....
 World and map size is fixed but random occurrences are random and very unique each time.
 You should have inventory system like Skyrim.
 There should be no saves, each new game you start is its own unique experience, once you close the game its gone.
+There are no classes for charachter, you are not limited to type of skills, you can be anyone.
 
 ## Style/Ascetic
 World should look beautiful, green trees and grass mixed with autumn colors with withered trees and areas as well.
