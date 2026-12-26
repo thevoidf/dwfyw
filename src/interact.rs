@@ -7,12 +7,13 @@ use crate::{
     Layer, Life, Screen,
     items::{Inventory, Item, ItemModels},
     meshes::{LOG_LENGTH, LOG_RADIUS, TreeKind},
-    npc::Npc,
+    npc::{Npc, Side},
     people::{BodySystems, Character, Held, Strike},
     player::{Controls, Notices, Player, PlayerSystems},
+    story::Story,
     terrain::{self, Rng},
     textures::Materials,
-    world::Models,
+    world::{Models, Owned},
 };
 use avian3d::{math::*, prelude::*};
 use bevy::prelude::*;
@@ -298,17 +299,20 @@ fn apply_damage(
     mut commands: Commands,
     mut hurt: MessageReader<Hurt>,
     mut died: MessageWriter<Died>,
-    mut people: Query<(&mut Health, &mut Character, &mut LinearVelocity, &Transform)>,
+    mut people: Query<(&mut Health, &mut Character, &mut LinearVelocity, &Transform, Has<Player>)>,
+    bag: Res<Inventory>,
 ) {
     for &Hurt { target, by, amount } in hurt.read() {
         let from = people.get(by).map(|p| p.3.translation).ok();
-        let Ok((mut health, mut character, mut velocity, at)) = people.get_mut(target) else {
+        let Ok((mut health, mut character, mut velocity, at, is_player)) = people.get_mut(target)
+        else {
             continue;
         };
         if character.dead {
             continue;
         }
-        health.now -= amount;
+        let taken = if is_player { bag.protection() } else { 0.0 };
+        health.now -= amount * (1.0 - taken);
         if let Some(from) = from {
             velocity.0 += (at.translation - from).with_y(0.0).normalize_or_zero() * 3.0;
         }
@@ -448,6 +452,18 @@ fn fly(
     }
 }
 
+/// Whether someone looking `forward` can see a person at `there`.
+fn sees(space: &SpatialQuery, at: Vec3, forward: Vec3, there: Vec3) -> bool {
+    let d = there - at;
+    let distance = d.length();
+    let ahead = d.with_y(0.0).normalize_or_zero().dot(forward);
+    let Ok(way) = Dir3::new(d) else { return true };
+    let walls = SpatialQueryFilter::from_mask(Layer::World);
+    distance < 14.0
+        && (ahead > 0.1 || distance < 1.2)
+        && space.cast_ray((at + Vec3::Y * 0.6).real(), way, distance, true, &walls).is_none()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pick_up(
     mut commands: Commands,
@@ -458,6 +474,11 @@ fn pick_up(
     mut loot: Query<&mut Loot>,
     mut inventory: ResMut<Inventory>,
     mut notices: ResMut<Notices>,
+    owned: Query<&Owned>,
+    player: Single<(Entity, &Transform), With<Player>>,
+    npcs: Query<(&Npc, &Character, &Transform)>,
+    space: SpatialQuery,
+    mut story: ResMut<Story>,
 ) {
     if !controls.active() || !keys.just_pressed(KeyCode::KeyE) {
         return;
@@ -466,6 +487,18 @@ fn pick_up(
     if let Ok(&Pickup(item)) = pickups.get(entity) {
         inventory.add(item, 1);
         notices.push(format!("+1 {}", item.name()));
+        if owned.get(entity).is_ok_and(|owner| !story.may_take(*owner)) {
+            let me = player.1.translation;
+            let witness = npcs.iter().find(|(npc, body, at)| {
+                npc.side == Side::Village
+                    && !body.dead
+                    && sees(&space, at.translation, body.forward(), me)
+            });
+            if let Some((npc, ..)) = witness {
+                story.crimes += 1;
+                notices.push(format!("{} saw you steal that", npc.name));
+            }
+        }
         commands.entity(entity).despawn();
         target.0 = None;
     } else if let Ok(mut loot) = loot.get_mut(entity) {

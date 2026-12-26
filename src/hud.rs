@@ -6,13 +6,14 @@ use crate::{
     dialogue::Talk,
     interact::{Choppable, Health, InteractSystems, Loot, Mineable, Pickup, Target},
     items::{Inventory, Item, ItemModels, RECIPES, Recipe, Station},
+    magic::Magic,
     menu::Creation,
     npc::{Mind, Npc},
     people::{Character, HEIGHT},
     player::{Controls, Notices, Pain, Panel, Player},
     story::{Fate, Stage, Story, Task},
     terrain,
-    world::{Workplace, spawn_item},
+    world::{Owned, Workplace, spawn_item},
 };
 use bevy::prelude::*;
 
@@ -28,7 +29,15 @@ pub fn plugin(app: &mut App) {
         Update,
         (
             use_panels.run_if(in_state(Screen::Playing)),
-            (show_prompt, show_notices, show_board, show_talk, show_health, show_marker),
+            (
+                show_prompt,
+                show_notices,
+                show_board,
+                show_talk,
+                show_health,
+                show_magic,
+                show_marker,
+            ),
         )
             .chain()
             .after(InteractSystems),
@@ -49,6 +58,12 @@ struct NoticeList;
 struct Objective;
 #[derive(Component)]
 struct HealthBar;
+#[derive(Component)]
+struct SpellName;
+#[derive(Component)]
+struct PowerBar;
+#[derive(Component)]
+struct PowerFill;
 #[derive(Component)]
 struct PainTint;
 #[derive(Component)]
@@ -134,6 +149,28 @@ fn spawn_hud(mut commands: Commands) {
         InGameOnly,
         Node { left: percent(3), bottom: percent(4), ..absolute() },
         children![(bar(230.0, 13.0), children![(HealthBar, fill())])],
+    ));
+    commands.spawn((
+        InGameOnly,
+        Node {
+            left: percent(3),
+            bottom: percent(6.6),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(4),
+            ..absolute()
+        },
+        children![
+            (SpellName, text("", 15.0, FADED)),
+            (
+                PowerBar,
+                bar(230.0, 8.0),
+                children![(
+                    PowerFill,
+                    Node { width: percent(100), height: percent(100), ..default() },
+                    BackgroundColor(Color::srgb(0.16, 0.30, 0.52)),
+                )],
+            ),
+        ],
     ));
     commands.spawn((
         InGameOnly,
@@ -262,6 +299,10 @@ fn near_station(at: Vec3, places: &Query<(&Workplace, &GlobalTransform)>, wanted
 fn weapons_and_food(item: Item) -> &'static str {
     if item.weapon().is_some() {
         "[E] Wield   [X] Drop"
+    } else if item.armor().is_some() {
+        "[E] Wear   [X] Drop"
+    } else if matches!(item, Item::Book(_)) {
+        "[E] Read   [X] Drop"
     } else if item.healing().is_some() {
         "[E] Use   [X] Drop"
     } else {
@@ -280,6 +321,8 @@ fn use_panels(
     player: Single<(&Transform, &mut Health, &Character), With<Player>>,
     places: Query<(&Workplace, &GlobalTransform)>,
     models: Res<ItemModels>,
+    mut magic: ResMut<Magic>,
+    mut story: ResMut<Story>,
 ) {
     if controls.panel == Panel::Talk || !controls.captured {
         return;
@@ -340,6 +383,15 @@ fn use_panels(
     let (item, _) = bag.iter().nth(cursor.0).unwrap();
     if act && item.weapon().is_some() {
         bag.equipped = if bag.equipped == Some(item) { None } else { Some(item) };
+    } else if act && item.armor().is_some() {
+        bag.wear(item);
+    } else if act && let Item::Book(spell) = item {
+        if magic.learn(spell) {
+            notices.push(format!("You learn {}. Right click casts it", spell.name()));
+            story.note(format!("I read the {}, and it read me.", spell.book()));
+        } else {
+            notices.push("You know every word of it");
+        }
     } else if act && let Some(healing) = item.healing() {
         if health.now >= health.max {
             notices.push("You feel fine already");
@@ -352,7 +404,9 @@ fn use_panels(
         // Lands on whatever is underfoot, indoors or out.
         let feet = at.translation.y - HEIGHT * 0.5;
         let level = terrain::height(p.x, p.z).max(feet - 0.05);
-        spawn_item(&mut commands, &models, item, Transform::from_xyz(p.x, level, p.z));
+        let lift = if item.lying() == Quat::IDENTITY { 0.0 } else { 0.1 };
+        let place = Transform::from_xyz(p.x, level + lift, p.z).with_rotation(item.lying());
+        spawn_item(&mut commands, &models, item, place);
     }
 }
 
@@ -413,7 +467,8 @@ fn show_board(
                 (label.to_string(), value, true)
             });
             lines.extend(list(rows.into(), creation.row, rows_len()));
-            lines.push(line(creation.identity().background.describe(), 16.0, PALE));
+            lines.push(line(creation.identity().background.describe(), 15.0, PALE));
+            lines.push(line("You own the clothes you stand in.", 15.0, FADED));
             lines.push(line("Up/Down choose   Left/Right change   Enter next", 14.0, FADED));
         }
         (Screen::Dead, _) => {
@@ -428,10 +483,17 @@ fn show_board(
             let rows: Vec<_> = bag
                 .iter()
                 .map(|(item, count)| {
-                    let worn = if bag.equipped == Some(item) { "  (in hand)" } else { "" };
+                    let worn = match (bag.equipped == Some(item), bag.worn.contains(&item)) {
+                        (true, _) => "  (in hand)",
+                        (_, true) => "  (worn)",
+                        _ => "",
+                    };
                     let about = match (item.weapon(), item.healing()) {
                         (Some(weapon), _) => format!("damage {:.0}", weapon.damage),
                         (_, Some(healing)) => format!("heals {healing:.0}"),
+                        _ if item.armor().is_some() => {
+                            format!("stops {:.0}%", item.armor().unwrap().1 * 100.0)
+                        }
                         _ => format!("{:.1} kg", item.weight() * count as f32),
                     };
                     (format!("{} ({count}){worn}", item.name()), about, true)
@@ -521,6 +583,8 @@ fn show_prompt(
     npcs: Query<(&Npc, &Character)>,
     loot: Query<(&Loot, &Name)>,
     bag: Res<Inventory>,
+    owned: Query<&Owned>,
+    story: Res<Story>,
     mut prompt: Single<&mut Text, With<Prompt>>,
     mut in_game: Query<&mut Visibility, With<InGameOnly>>,
 ) {
@@ -530,7 +594,7 @@ fn show_prompt(
     }
     let mut message = String::new();
     if !controls.captured {
-        message = "Click to go on\n\nWASD move   Shift run   Space jump   V change view\nLeft click strike   E talk, take, search\nTab belongings   C make   J journal   Esc release mouse".into();
+        message = "Click to go on\n\nWASD move   Shift run   Space jump   V change view\nLeft click strike   E talk, take, search\nRight click cast   R change spell   M sound on or off\nTab belongings   C make   J journal   Esc release mouse".into();
     } else if controls.panel == Panel::None
         && let Some(entity) = target.0
     {
@@ -543,7 +607,9 @@ fn show_prompt(
             let how = if weapon.mine > 0 { "[Click] Mine" } else { "Needs a pickaxe" };
             message = format!("{name}\n{how}");
         } else if let Ok(Pickup(item)) = pickups.get(entity) {
-            message = format!("{}\n[E] Take", item.name());
+            let owner = owned.get(entity).ok().filter(|&&owner| !story.may_take(owner));
+            let how = if owner.is_some() { "[E] Steal" } else { "[E] Take" };
+            message = format!("{}\n{how}", item.name());
         } else if let Ok((loot, name)) = loot.get(entity) {
             let how = if loot.0.is_empty() { "Empty" } else { "[E] Search" };
             message = format!("{name}\n{how}");
@@ -618,6 +684,20 @@ fn show_health(
             foe_name.0 = npc.name.clone();
         }
     }
+}
+
+fn show_magic(
+    magic: Res<Magic>,
+    mut name: Single<&mut Text, With<SpellName>>,
+    mut bar: Single<&mut Visibility, With<PowerBar>>,
+    mut fill: Single<&mut Node, With<PowerFill>>,
+) {
+    let spell = magic.chosen().map_or("", |spell| spell.name());
+    if name.0 != spell {
+        name.0 = spell.into();
+    }
+    bar.set_if_neq(if spell.is_empty() { Visibility::Hidden } else { Visibility::Inherited });
+    fill.width = percent(magic.power);
 }
 
 #[allow(clippy::type_complexity)]

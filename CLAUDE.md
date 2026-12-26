@@ -16,13 +16,20 @@ it, point that out. Do not edit it unless asked.
 - Unit tests: `cargo test --features dev`
 - Scripted playthrough: `cargo run --features dev -- --playtest DIR SCENARIO`.
   Plays by itself, saves screenshots to DIR, and exits with an error if a step
-  fails. Scenarios: `gather`, `village`, `fight`, `story`, `events`, and `views`
-  (scenery and frame times; run it alone). The others can run three at a time.
+  fails. Scenarios: `gather`, `village`, `fight`, `story`, `events`, `arms`
+  (arms, magic, the king, stealing), `sounds`, and `views` (scenery and frame
+  times; run it alone). The others can run three at a time.
   Look at the screenshots after visual changes. Keep it updated as the game grows.
+  Keep its windows in view: pictures can come out black otherwise.
+- Art: `blender -b --factory-startup -P art/FILE.py -- NAME...`, where FILE is
+  `buildings` (models), `surfaces` (textures) or `land` (`assets/land.bin`, no
+  names). Blender is in `/Applications/Blender.app/Contents/MacOS/`.
 
 ## Rules that are easy to break
 - No saves. Everything belonging to one life has the `Life` component and is
   thrown away before the next one, which gets a new seed.
-- No classes. A `Background` only decides what someone starts out with.
-- No asset files: meshes, textures and people are all made in code.
+- No classes. Everyone starts with nothing; a `Background` is only a story.
+- Everything in `assets/` is made by the scripts in `art/`. Change those and run
+  them again, never the results. Places in `art/land.py` and `src/terrain.rs`
+  must match. Trees, items, people and sounds are made in Rust.
 - Every view should draw in under 16.7 ms on an M1 Pro.

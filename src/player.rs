@@ -3,9 +3,9 @@
 use crate::{
     Layer, Life, Screen,
     interact::{Died, Health, Hurt},
-    items::{Inventory, ItemModels},
+    items::{Inventory, Item, ItemModels},
     npc::Npc,
-    people::{self, BodySystems, Character, Held, Look, Rig},
+    people::{self, BodySystems, Character, Held, Look, Outfit, Rig},
     story::{Background, Story},
     terrain,
     textures::Materials,
@@ -16,7 +16,7 @@ use bevy::{
     camera::Exposure,
     core_pipeline::tonemapping::Tonemapping,
     input::mouse::AccumulatedMouseMotion,
-    light::NotShadowCaster,
+    light::{NotShadowCaster, ShadowFilteringMethod},
     pbr::AtmosphereSettings,
     post_process::bloom::Bloom,
     prelude::*,
@@ -48,7 +48,7 @@ pub fn plugin(app: &mut App) {
                     .after(PlayerSystems)
                     .before(crate::interact::InteractSystems)
                     .run_if(in_state(Screen::Playing)),
-                (show_first_person_item, feel_pain, pause),
+                (show_first_person_item, feel_pain, pause, dress),
                 die.run_if(in_state(Screen::Playing)),
             ),
         );
@@ -140,6 +140,7 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     commands.init_resource::<Pain>();
     commands.spawn((
         Camera3d::default(),
+        SpatialListener::new(0.2),
         Projection::Perspective(PerspectiveProjection {
             fov: 65f32.to_radians(),
             near: 0.05,
@@ -153,7 +154,7 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
             intensity: 11500.0,
             ..EnvironmentMapLight::hemispherical_gradient(
                 &mut images,
-                Color::srgb(0.58, 0.72, 0.95),
+                Color::srgb(0.69, 0.75, 0.85),
                 Color::srgb(0.74, 0.73, 0.70),
                 Color::srgb(0.36, 0.31, 0.25),
             )
@@ -163,6 +164,8 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         Bloom::NATURAL,
         Msaa::Off,
         TemporalAntiAliasing::default(),
+        // Looks the same as the softer default here, and saves a millisecond.
+        ShadowFilteringMethod::Hardware2x2,
     ));
 }
 
@@ -180,7 +183,8 @@ fn begin(
     mut controls: ResMut<Controls>,
 ) {
     *view = View::FirstPerson;
-    *inventory = identity.background.kit();
+    // Everyone starts with nothing but the clothes they wear.
+    *inventory = Inventory::default();
     controls.panel = Panel::None;
     notices.0.clear();
     story.player = identity.name.clone();
@@ -219,8 +223,9 @@ fn begin(
     ));
     let (village, elder) = (story.village.clone(), story.elder.clone());
     story.note(format!(
-        "I am {}. The road ends near a village called {village}. They say its elder, {elder}, is looking for someone who isn't afraid of the woods.",
-        identity.name
+        "I am {}. {} Now I own the clothes I'm wearing. The road ends at the sea, in a village called {village}. They say its elder, {elder}, is looking for someone who isn't afraid of the woods.",
+        identity.name,
+        identity.background.describe()
     ));
     notices.push(format!("The road west leads to {village}"));
 }
@@ -333,6 +338,33 @@ fn show_first_person_item(
         Some(item) => commands.entity(hand).insert(models.get(item)),
         None => commands.entity(hand).remove::<(Mesh3d, MeshMaterial3d<StandardMaterial>)>(),
     };
+}
+
+/// Shows the armour the player has put on.
+fn dress(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    bag: Res<Inventory>,
+    identity: Res<Identity>,
+    rig: Query<Ref<Rig>, With<Player>>,
+    mut shown: Local<Vec<Item>>,
+) {
+    let Ok(rig) = rig.single() else { return };
+    if rig.is_added() {
+        shown.clear();
+    }
+    if *shown == bag.worn {
+        return;
+    }
+    *shown = bag.worn.clone();
+    let mut look = identity.look.clone();
+    look.helm = shown.contains(&Item::IronHelm);
+    if shown.contains(&Item::MailHauberk) {
+        look.outfit = Outfit::Mail;
+    } else if shown.contains(&Item::Gambeson) {
+        look.outfit = Outfit::Leather;
+    }
+    people::redress(&mut commands, &mut meshes, &rig, &look);
 }
 
 #[allow(clippy::type_complexity)]

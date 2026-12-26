@@ -181,6 +181,11 @@ pub fn grassy(x: f32, z: f32) -> f32 {
     lush * shaded * (1.0 - bare).powi(2) * (1.0 - 0.55 * withered(x, z))
 }
 
+/// How thickly fallen leaves cover the ground, 0..1.
+pub fn littered(x: f32, z: f32) -> f32 {
+    cover(x, z, Cover::Leaves)
+}
+
 /// How much sand there is, 0..1.
 pub fn sandy(x: f32, z: f32) -> f32 {
     cover(x, z, Cover::Sand)

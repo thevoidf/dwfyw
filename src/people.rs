@@ -23,6 +23,7 @@ const SWING_IMPACT: f32 = 0.45;
 
 pub fn plugin(app: &mut App) {
     app.add_message::<Strike>()
+        .add_message::<Step>()
         .add_systems(FixedUpdate, walk)
         .add_systems(Update, (swing, animate, show_held).chain().in_set(BodySystems));
 }
@@ -33,6 +34,10 @@ pub struct BodySystems;
 /// Sent at the moment someone's swing would connect.
 #[derive(Message)]
 pub struct Strike(pub Entity);
+
+/// Sent whenever someone puts a foot down.
+#[derive(Message)]
+pub struct Step(pub Entity);
 
 #[derive(Component, Default)]
 pub struct Character {
@@ -45,6 +50,8 @@ pub struct Character {
     swing: Option<(f32, f32)>,
     stride: f32,
     pub dead: bool,
+    /// Seconds left of holding out the left hand to cast something.
+    pub gesture: f32,
 }
 
 impl Character {
@@ -124,6 +131,7 @@ pub struct Look {
     pub beard: bool,
     pub cloth: Vec3,
     pub outfit: Outfit,
+    pub helm: bool,
 }
 
 pub const SKINS: [Vec3; 5] = [
@@ -164,6 +172,7 @@ impl Look {
             beard: rng.unit() < 0.4,
             cloth: CLOTHS[rng.index(CLOTHS.len())] * rng.range(0.7, 1.2),
             outfit,
+            helm: false,
         }
     }
 }
@@ -325,7 +334,8 @@ fn head(look: &Look) -> Mesh {
             rings.iter().map(|&(y, z, rx, rz)| ring(y, z, rx, rz, color)).collect();
         m.loft(&rings, 16);
     };
-    match look.hair {
+    let hair_shown = if look.helm && look.hair != Hair::Long { Hair::Bald } else { look.hair };
+    match hair_shown {
         Hair::Short => shell(
             &[
                 (0.10, 0.052, 0.058, 0.046),
@@ -362,7 +372,35 @@ fn head(look: &Look) -> Mesh {
         }
         Hair::Bald => {}
     }
+    if look.helm {
+        helm(&mut m, Vec3::ZERO);
+    }
     m.build()
+}
+
+/// A pointed helmet with a bar over the nose, for a head at `at`.
+pub fn helm(m: &mut MeshBuilder, at: Vec3) {
+    let rings = [
+        (0.185, 0.0, 0.090, 0.112, 0.7),
+        (0.205, 0.004, 0.092, 0.114, 1.0),
+        (0.255, 0.006, 0.084, 0.104, 1.1),
+        (0.305, 0.008, 0.058, 0.072, 1.15),
+        (0.345, 0.010, 0.024, 0.030, 1.2),
+        (0.362, 0.010, 0.004, 0.005, 1.2),
+    ];
+    let rings: Vec<Ring> = rings
+        .iter()
+        .map(|&(y, z, rx, rz, shade)| ring(y + at.y, z + at.z, rx, rz, IRON * 0.55 * shade))
+        .collect();
+    m.loft(&rings, 18);
+    let nose = at + Vec3::new(0.0, 0.17, -0.116);
+    m.block(nose, Vec3::new(0.018, 0.075, 0.007), Quat::from_rotation_x(-0.12), IRON * 0.6);
+}
+
+/// Changes what someone is wearing.
+pub fn redress(commands: &mut Commands, meshes: &mut Assets<Mesh>, rig: &Rig, look: &Look) {
+    commands.entity(rig.body).insert(Mesh3d(meshes.add(torso(look))));
+    commands.entity(rig.head).insert(Mesh3d(meshes.add(head(look))));
 }
 
 fn limb_mesh(points: &[(f32, f32, f32)], color: Vec3) -> MeshBuilder {
@@ -591,13 +629,14 @@ fn walk(
 }
 
 fn animate(
-    mut people: Query<(&mut Character, &LinearVelocity, &Rig)>,
+    mut people: Query<(Entity, &mut Character, &LinearVelocity, &Rig)>,
+    mut steps: MessageWriter<Step>,
     mut joints: Query<&mut Transform, Without<Character>>,
     time: Res<Time>,
 ) {
     let dt = time.delta_secs();
     let ease = 1.0 - (-14.0 * dt).exp();
-    for (mut person, velocity, rig) in &mut people {
+    for (entity, mut person, velocity, rig) in &mut people {
         let mut turn = |entity: Entity, x: f32, z: f32| {
             if let Ok(mut joint) = joints.get_mut(entity) {
                 let goal = Quat::from_euler(EulerRot::ZXY, z, x, 0.0);
@@ -622,13 +661,24 @@ fn animate(
         }
         let speed = velocity.xz().length();
         if person.grounded {
+            let before = person.stride;
             person.stride += speed * dt * (2.3 - 0.09 * speed);
+            // A foot comes down every half cycle.
+            if (before / PI).floor() != (person.stride / PI).floor() && speed > 0.4 {
+                steps.write(Step(entity));
+            }
         }
         let reach = if person.grounded { (speed / 7.0).min(1.0).powf(0.7) * 0.85 } else { 0.4 };
         let (s, c) = person.stride.sin_cos();
         let blow = person.swing_amount();
-        turn(rig.arms[0], -s * reach * 0.8, -0.10);
-        turn(rig.forearms[0], 0.25 + reach * 0.7, 0.0);
+        person.gesture = (person.gesture - dt).max(0.0);
+        if person.gesture > 0.0 {
+            turn(rig.arms[0], 1.5, 0.05);
+            turn(rig.forearms[0], 0.1, 0.0);
+        } else {
+            turn(rig.arms[0], -s * reach * 0.8, -0.10);
+            turn(rig.forearms[0], 0.25 + reach * 0.7, 0.0);
+        }
         // The right arm goes up over the shoulder, then down and across.
         let (raise, across) =
             if blow < 0.0 { (-blow * 2.7, 0.15) } else { (blow * 0.9, -blow * 0.35) };

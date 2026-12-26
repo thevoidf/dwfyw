@@ -1,6 +1,7 @@
 //! Every item in the game: what it is called, what it does and how it looks.
 
 use crate::{
+    magic::Spell,
     meshes::{self, IRON, MeshBuilder, ROCK, TIMBER, ring},
     textures::Materials,
 };
@@ -17,6 +18,11 @@ pub enum Item {
     Dagger,
     IronSword,
     Greataxe,
+    Gambeson,
+    MailHauberk,
+    IronHelm,
+    /// Teaches a spell to whoever reads it.
+    Book(Spell),
     Bread,
     Apple,
     Mushroom,
@@ -48,8 +54,13 @@ pub struct Weapon {
 
 pub const FISTS: Weapon = Weapon { damage: 5.0, chop: 0, mine: 0, seconds: 0.45 };
 
-pub const RELICS: [&str; 5] =
-    ["Founder's Bell", "Silver Antlers", "Drowned King's Cup", "Iron Crown", "Ash Lantern"];
+pub const RELICS: [&str; 5] = [
+    "Founder's Bell",
+    "Silver Reliquary",
+    "Drowned King's Cup",
+    "Abbot's Crozier",
+    "Martyr's Skull",
+];
 pub const KEEPSAKES: [&str; 6] = [
     "Wedding Ring",
     "Carved Horse",
@@ -71,6 +82,9 @@ impl Item {
             Dagger,
             IronSword,
             Greataxe,
+            Gambeson,
+            MailHauberk,
+            IronHelm,
             Bread,
             Apple,
             Mushroom,
@@ -86,6 +100,7 @@ impl Item {
             Mug,
             Pot,
         ];
+        all.extend(Spell::ALL.map(Book));
         all.extend((0..RELICS.len() as u8).map(Relic));
         all.extend((0..KEEPSAKES.len() as u8).map(Keepsake));
         all
@@ -100,8 +115,12 @@ impl Item {
             StonePickaxe => "Stone Pickaxe",
             IronPickaxe => "Iron Pickaxe",
             Dagger => "Dagger",
-            IronSword => "Iron Sword",
-            Greataxe => "Greataxe",
+            IronSword => "Arming Sword",
+            Greataxe => "Long Axe",
+            Gambeson => "Padded Gambeson",
+            MailHauberk => "Mail Hauberk",
+            IronHelm => "Iron Helm",
+            Book(spell) => spell.book(),
             Bread => "Bread",
             Apple => "Apple",
             Mushroom => "Mushroom",
@@ -131,7 +150,10 @@ impl Item {
             Stew | Pot => 1.0,
             Wood | Stone | IronIngot | Club | IronSword => 2.0,
             IronOre | Axe | StonePickaxe | IronPickaxe => 3.0,
+            IronHelm | Book(_) => 2.0,
+            Gambeson => 4.0,
             Greataxe | Relic(_) => 5.0,
+            MailHauberk => 12.0,
         }
     }
 
@@ -150,6 +172,10 @@ impl Item {
             IronPickaxe => 40,
             IronSword => 45,
             Greataxe => 60,
+            Gambeson => 35,
+            IronHelm => 40,
+            Book(_) => 70,
+            MailHauberk => 130,
         }
     }
 
@@ -168,6 +194,24 @@ impl Item {
         Some(Weapon { damage, chop, mine, seconds })
     }
 
+    /// Where it is worn, and the share of every blow it takes.
+    pub fn armor(self) -> Option<(Slot, f32)> {
+        match self {
+            Item::Gambeson => Some((Slot::Body, 0.18)),
+            Item::MailHauberk => Some((Slot::Body, 0.38)),
+            Item::IronHelm => Some((Slot::Head, 0.14)),
+            _ => None,
+        }
+    }
+
+    /// How it lies when put down on the ground.
+    pub fn lying(self) -> Quat {
+        match self.armor() {
+            Some((Slot::Body, _)) => Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            _ => Quat::IDENTITY,
+        }
+    }
+
     /// Health restored by eating or using it.
     pub fn healing(self) -> Option<f32> {
         use Item::*;
@@ -181,6 +225,12 @@ impl Item {
             _ => return None,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Body,
+    Head,
 }
 
 /// Places where some things have to be made.
@@ -228,12 +278,16 @@ pub const RECIPES: &[Recipe] = &[
         needs: &[(Item::IronIngot, 4), (Item::Wood, 3)],
         at: Station::Forge,
     },
+    Recipe { makes: Item::IronHelm, needs: &[(Item::IronIngot, 2)], at: Station::Forge },
+    Recipe { makes: Item::MailHauberk, needs: &[(Item::IronIngot, 6)], at: Station::Forge },
 ];
 
 #[derive(Resource, Default, Clone)]
 pub struct Inventory {
     items: BTreeMap<Item, u32>,
     pub equipped: Option<Item>,
+    /// Armour being worn, at most one piece for each part of the body.
+    pub worn: Vec<Item>,
 }
 
 impl Inventory {
@@ -259,6 +313,7 @@ impl Inventory {
             if self.equipped == Some(item) {
                 self.equipped = None;
             }
+            self.worn.retain(|&worn| worn != item);
         } else {
             self.items.insert(item, have - count);
         }
@@ -275,6 +330,25 @@ impl Inventory {
 
     pub fn weapon(&self) -> Weapon {
         self.equipped.and_then(Item::weapon).unwrap_or(FISTS)
+    }
+
+    /// Puts armour on in place of what was there, or takes it off.
+    pub fn wear(&mut self, item: Item) {
+        let Some((slot, _)) = item.armor() else { return };
+        let off = self.worn.contains(&item);
+        self.worn.retain(|worn| worn.armor().is_some_and(|a| a.0 != slot));
+        if !off && self.count(item) > 0 {
+            self.worn.push(item);
+        }
+    }
+
+    pub fn using(&self, item: Item) -> bool {
+        self.equipped == Some(item) || self.worn.contains(&item)
+    }
+
+    /// The share of a blow that armour takes.
+    pub fn protection(&self) -> f32 {
+        self.worn.iter().filter_map(|item| item.armor()).map(|a| a.1).sum()
     }
 
     pub fn can_make(&self, recipe: &Recipe) -> bool {
@@ -460,6 +534,62 @@ fn model(
             m.block(up(0.025), Vec3::new(0.18, 0.05, 0.07), Quat::IDENTITY, IRON);
             &materials.metal
         }
+        Gambeson | MailHauberk => {
+            // As if hanging on a stand, with its hem at the origin.
+            let color = if item == Gambeson { Vec3::new(0.36, 0.29, 0.19) } else { IRON * 0.6 };
+            let shape = [
+                (0.0, 0.215, 0.130, 0.8),
+                (0.30, 0.175, 0.105, 1.0),
+                (0.42, 0.180, 0.108, 1.0),
+                (0.62, 0.205, 0.115, 1.05),
+                (0.72, 0.170, 0.090, 1.05),
+                (0.77, 0.075, 0.065, 0.9),
+            ];
+            m.loft(&shape.map(|(y, rx, rz, shade)| ring(y, 0.0, rx, rz, color * shade)), 18);
+            for side in [-1.0, 1.0] {
+                let p = |x: f32, y: f32| Vec3::new(x * side, y, 0.0);
+                let sleeve = [p(0.15, 0.68), p(0.25, 0.58), p(0.31, 0.40), p(0.33, 0.26)];
+                m.limb(&sleeve, &[0.070, 0.066, 0.058, 0.052], 10, color * 0.95);
+            }
+            if item == Gambeson {
+                // Rows of stitches hold the padding in place.
+                for i in -3..=3 {
+                    let x = i as f32 * 0.05;
+                    let z =
+                        |r: f32, deep: f32| -deep * (1.0 - (x / r).powi(2)).max(0.0).sqrt() - 0.002;
+                    let seam = [
+                        Vec3::new(x, 0.03, z(0.213, 0.129)),
+                        Vec3::new(x, 0.32, z(0.175, 0.105)),
+                        Vec3::new(x, 0.60, z(0.203, 0.114)),
+                    ];
+                    m.limb(&seam, &[0.004; 3], 4, color * 0.45);
+                }
+            }
+            if item == Gambeson { &materials.cloth } else { &materials.metal }
+        }
+        IronHelm => {
+            crate::people::helm(&mut m, up(-0.13));
+            &materials.metal
+        }
+        Book(spell) => {
+            let hide = match spell {
+                Spell::Fire => Vec3::new(0.24, 0.045, 0.025),
+                Spell::Mend => Vec3::new(0.10, 0.13, 0.05),
+                Spell::Gust => Vec3::new(0.06, 0.09, 0.15),
+            };
+            let page = Vec3::new(0.52, 0.45, 0.31);
+            let flat = Quat::IDENTITY;
+            m.block(up(0.035), Vec3::new(0.21, 0.052, 0.28), flat, page);
+            for y in [0.005, 0.065] {
+                m.block(up(y), Vec3::new(0.23, 0.010, 0.30), flat, hide);
+            }
+            m.block(Vec3::new(-0.115, 0.035, 0.0), Vec3::new(0.012, 0.07, 0.30), flat, hide * 0.8);
+            m.ellipsoid(up(0.07), Vec3::new(0.035, 0.008, 0.035), gold);
+            for (x, z) in [(-0.09, -0.12), (0.09, -0.12), (-0.09, 0.12), (0.09, 0.12)] {
+                m.ellipsoid(Vec3::new(x, 0.07, z), Vec3::new(0.014, 0.006, 0.014), gold);
+            }
+            &materials.cloth
+        }
         Relic(_) => {
             let rings =
                 [(0.0, 0.09), (0.03, 0.09), (0.05, 0.03), (0.12, 0.03), (0.16, 0.10), (0.27, 0.12)];
@@ -510,6 +640,21 @@ mod tests {
         assert_eq!(bag.count(Item::Wood), 4);
         assert!(bag.take(Item::Wood, 4));
         assert_eq!(bag.iter().count(), 0);
+    }
+
+    #[test]
+    fn armor_goes_on_one_piece_per_part_of_the_body() {
+        let mut bag = Inventory::default();
+        bag.wear(Item::Gambeson);
+        assert_eq!(bag.protection(), 0.0);
+        for item in [Item::Gambeson, Item::MailHauberk, Item::IronHelm] {
+            bag.add(item, 1);
+            bag.wear(item);
+        }
+        assert_eq!(bag.worn, [Item::MailHauberk, Item::IronHelm]);
+        bag.wear(Item::IronHelm);
+        bag.take(Item::MailHauberk, 1);
+        assert!(bag.worn.is_empty() && bag.protection() == 0.0);
     }
 
     #[test]

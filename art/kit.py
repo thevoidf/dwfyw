@@ -221,8 +221,13 @@ class Kit:
         tile = TILE[mat]
         uv = np.stack(np.broadcast_arrays(u * length / tile, base[..., 2] / tile), -1)
         tint = self.tone(1.0, 0.06) if tint is None else tint
-        for side in (1, -1):
-            self.grid(mat, base + out * (thick / 2 * side + push[..., None]), uv, tint, flip=side == -1)
+        sheets = [base + out * (thick / 2 * side + push[..., None]) for side in (1, -1)]
+        for sheet in sheets:
+            self.grid(mat, sheet, uv, tint)
+        # The edges, so that it is solid and has an inside and an outside.
+        for edge in (np.s_[:, 0], np.s_[:, -1], np.s_[0, :], np.s_[-1, :]):
+            rim = np.stack([sheet[edge] for sheet in sheets])
+            self.grid(mat, rim, np.stack([uv[edge], uv[edge] + (thick / tile, 0)]), tint)
         if solid:
             for i in range(3):
                 share = 1 - (i + 0.5) / 3

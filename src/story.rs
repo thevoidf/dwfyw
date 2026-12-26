@@ -3,46 +3,115 @@
 
 use crate::{
     items::{Inventory, Item, KEEPSAKES, RELICS},
-    terrain::{self, CAMP, RUIN, Rng, VILLAGE},
+    terrain::{self, CAMP, CITY, RUIN, Rng, VILLAGE},
+    world::Owned,
 };
 use bevy::prelude::*;
 
-const NAMES: [&str; 48] = [
-    "Aldra", "Brannoc", "Cerys", "Dunstan", "Edda", "Fenwick", "Gytha", "Harl", "Isolde", "Jorund",
-    "Kestrel", "Lorcan", "Maren", "Njal", "Oswin", "Perrin", "Runa", "Sigrid", "Torvald", "Una",
-    "Varek", "Wenna", "Yrsa", "Zoran", "Agnes", "Bram", "Corin", "Dagny", "Eskil", "Freya",
-    "Garrick", "Hilde", "Ivo", "Jessamy", "Kjell", "Lisbet", "Mungo", "Nessa", "Orla", "Piers",
-    "Ragna", "Stig", "Tilda", "Ulf", "Vigdis", "Wystan", "Ylva", "Osric",
+/// First names from the England, France and Germany of the time.
+const NAMES: [&str; 60] = [
+    "Aldous",
+    "Agnes",
+    "Alys",
+    "Anselm",
+    "Arnaud",
+    "Aveline",
+    "Baldwin",
+    "Beatrix",
+    "Berthold",
+    "Blanche",
+    "Cecily",
+    "Clemence",
+    "Conrad",
+    "Constance",
+    "Dietrich",
+    "Edith",
+    "Edmund",
+    "Eleanor",
+    "Emma",
+    "Everard",
+    "Fulk",
+    "Geoffrey",
+    "Gerhard",
+    "Gisela",
+    "Godfrey",
+    "Gunther",
+    "Hawise",
+    "Heloise",
+    "Hildegard",
+    "Hugh",
+    "Ida",
+    "Isabel",
+    "Joscelin",
+    "Jutta",
+    "Lambert",
+    "Leofric",
+    "Mabel",
+    "Margery",
+    "Matilda",
+    "Odo",
+    "Osbert",
+    "Petronilla",
+    "Philippa",
+    "Piers",
+    "Ralph",
+    "Rohese",
+    "Roland",
+    "Rosamund",
+    "Sibyl",
+    "Simon",
+    "Theobald",
+    "Thibault",
+    "Thomas",
+    "Ulrich",
+    "Walter",
+    "Wilfred",
+    "Wulfstan",
+    "Wymarc",
+    "Ysabeau",
+    "Yvette",
 ];
 const BYNAMES: [&str; 20] = [
     "the Lame",
     "Half-Ear",
     "Mudfoot",
     "the Quiet",
-    "Crowfeeder",
+    "Bad-Neighbour",
     "of the Marsh",
     "Red-Hand",
     "the Younger",
-    "Ironjaw",
+    "Longshanks",
     "Nine-Fingers",
     "the Unlucky",
     "Greycloak",
-    "Saltbeard",
+    "the Tanner",
     "the Tall",
-    "Barrowborn",
-    "Oathbreaker",
+    "Lackland",
+    "the Forsworn",
     "Thistle",
     "the Hungry",
-    "Stormcrow",
+    "Without-Bread",
     "of No Place",
 ];
 const VILLAGE_STARTS: [&str; 10] =
-    ["Crow", "Ash", "Mire", "Thorn", "Stag", "Hollow", "Red", "Wolf", "Mud", "Iron"];
-const VILLAGE_ENDS: [&str; 8] = ["ford", "wick", "stead", "fell", "mere", "holt", "barrow", "gate"];
+    ["Crow", "Ash", "Mire", "Thorn", "Hart", "Hollow", "Red", "Wolf", "Mud", "Gull"];
+const VILLAGE_ENDS: [&str; 8] = ["ford", "wick", "ham", "ley", "mere", "holt", "bury", "ton"];
+const CITIES: [&str; 8] = [
+    "Kingsbridge",
+    "Beaumarch",
+    "Rothenfels",
+    "Aldermont",
+    "Havrecourt",
+    "Falkenburg",
+    "Montclair",
+    "Eisenach",
+];
+const KINGS: [&str; 9] =
+    ["Henry", "Stephen", "William", "Philip", "Louis", "Conrad", "Frederick", "Robert", "Charles"];
 
 /// Where someone came from before the game starts.
-/// Only decides what someone starts out with. There are no classes: anyone can
-/// do anything, equally well.
+/// It is only a memory. There are no classes, everyone starts with nothing, and
+/// anyone can do anything, equally well.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Background {
     #[default]
@@ -59,32 +128,12 @@ impl Background {
 
     pub fn describe(self) -> &'static str {
         match self {
-            Self::Woodcutter => "An axe, bread and a few coins.",
-            Self::Soldier => "A sword, stale bread and hardly any coins.",
-            Self::Thief => "A dagger, apples, and 40 coins that were someone else's.",
-            Self::Healer => "Bandages, herbs, and a club for the difficult ones.",
-            Self::Miner => "A pickaxe and some ore.",
+            Self::Woodcutter => "I cut wood for an abbey, until the abbey burned.",
+            Self::Soldier => "I marched for a lord who never paid. I sold the sword in spring.",
+            Self::Thief => "I stole for a living, until someone stole all of it.",
+            Self::Healer => "I tended the sick, until they blamed me for it.",
+            Self::Miner => "I dug silver for a bishop. The shaft fell in. I was at the ale-house.",
         }
-    }
-
-    pub fn kit(self) -> Inventory {
-        let mut bag = Inventory::default();
-        let things: &[(Item, u32)] = match self {
-            Self::Woodcutter => &[(Item::Axe, 1), (Item::Bread, 3), (Item::Coin, 10)],
-            Self::Soldier => &[(Item::IronSword, 1), (Item::Bread, 1), (Item::Coin, 5)],
-            Self::Thief => &[(Item::Dagger, 1), (Item::Apple, 2), (Item::Coin, 40)],
-            Self::Healer => {
-                &[(Item::Club, 1), (Item::Bandage, 4), (Item::Herb, 4), (Item::Coin, 15)]
-            }
-            Self::Miner => {
-                &[(Item::StonePickaxe, 1), (Item::IronOre, 2), (Item::Bread, 2), (Item::Coin, 10)]
-            }
-        };
-        for &(item, count) in things {
-            bag.add(item, count);
-        }
-        bag.equipped = Some(things[0].0);
-        bag
     }
 }
 
@@ -160,6 +209,14 @@ pub struct Story {
     pub elder: String,
     pub chief: String,
     pub runaway: String,
+    pub city: String,
+    pub king: String,
+    /// The smith and the priest have said to help yourself.
+    pub armed: bool,
+    pub lettered: bool,
+    /// The king has lent the player some of his guards.
+    pub backed: bool,
+    pub knighted: bool,
     pub relic: Item,
     pub grudge: &'static str,
     /// Something that would shake the chief, known to the runaways.
@@ -195,14 +252,14 @@ impl Story {
                 "was cast out one winter for stealing grain, and never forgave us",
                 "says the village burned a sister as a witch. The old folk won't speak of it",
                 "grew up here, right in this house, and left with blood on the doorstep",
-                "wants the whole valley, and thinks our people will follow whoever holds it",
+                "wants this whole shore, and thinks our people will follow whoever holds it",
                 "lost a hand of dice to me years ago. I wish I were joking",
             ],
         );
         let secret = pick(
             &mut rng,
             &[
-                "has been selling out the gang to the king's men, one name at a time",
+                "has been selling out the gang to the king's sheriff, one name at a time",
                 "is dying of the coughing sickness, and has told nobody",
                 "has a daughter in the village who doesn't know",
                 "never won a duel in their life. Every one of those stories was bought",
@@ -219,6 +276,8 @@ impl Story {
                 "They said we owed a debt that our grandfathers signed for",
             ],
         );
+        let city = pick(&mut rng, &CITIES);
+        let king = pick(&mut rng, &KINGS);
         let mut story = Self {
             rng,
             player: "Stranger".into(),
@@ -226,6 +285,12 @@ impl Story {
             elder: String::new(),
             chief: String::new(),
             runaway: String::new(),
+            city: city.into(),
+            king: format!("King {king}"),
+            armed: false,
+            lettered: false,
+            backed: false,
+            knighted: false,
             relic,
             grudge,
             secret,
@@ -276,6 +341,14 @@ impl Story {
         format!("{} {}", self.name(), self.pick(&BYNAMES))
     }
 
+    pub fn may_take(&self, owner: Owned) -> bool {
+        match owner {
+            Owned::Smith => self.armed,
+            Owned::Church => self.lettered,
+            Owned::Household => false,
+        }
+    }
+
     pub fn note(&mut self, entry: impl Into<String>) {
         self.journal.push(entry.into());
     }
@@ -283,7 +356,9 @@ impl Story {
     /// Makes up a problem for a villager to have.
     pub fn add_quest(&mut self, giver: &str, giver_at: Vec3) -> usize {
         let number = self.quests.len();
-        let (task, plea) = match self.rng.index(5) {
+        let lost = self.quests.iter().filter(|q| matches!(q.task, Task::Find(..))).count();
+        let kind = self.rng.index(if lost < KEEPSAKES.len() { 5 } else { 3 });
+        let (task, plea) = match kind {
             0 | 1 => {
                 let (item, few, many, plea) = [
                     (Item::Wood, 5, 9, "The roof won't last another storm, and my back is done."),
@@ -325,7 +400,7 @@ impl Story {
                 (Task::Slay(2 + self.rng.index(2) as u32, 0), plea.to_string())
             }
             _ => {
-                let item = Item::Keepsake((number % KEEPSAKES.len()) as u8);
+                let item = Item::Keepsake(lost as u8);
                 let place = self.wild_spot(16.0);
                 let near = describe_place(place);
                 let plea = format!(
@@ -383,7 +458,11 @@ impl Story {
         } else if !self.met_elder {
             (format!("Find {}, the elder of {}", self.elder, self.village), village)
         } else if !self.knows_camp {
-            ("Ask the people hiding in the old ruin about the bandits".into(), Some(RUIN.ground()))
+            (
+                "Ask the people hiding in the old chapel, north of the road, about the bandits"
+                    .into(),
+                Some(RUIN.ground()),
+            )
         } else {
             (
                 format!("Get the {relic} back from {}, one way or another", self.chief),
@@ -417,9 +496,10 @@ impl Story {
 
 pub fn describe_place(p: Vec3) -> String {
     let (name, center) = [
-        ("the old ruin", RUIN.center),
+        ("the old chapel", RUIN.center),
         ("the bandits' camp", CAMP.center),
         ("the village", VILLAGE.center),
+        ("the city", CITY.center),
         ("the forest inn", terrain::INNS[0].center),
         ("the meadow inn", terrain::INNS[1].center),
         ("the first mill", terrain::MILLS[0].center),
@@ -441,24 +521,24 @@ pub fn describe_place(p: Vec3) -> String {
 pub fn life_story(rng: &mut Rng) -> String {
     let mut pick = |from: &[&'static str]| from[rng.index(from.len())];
     let who = pick(&[
-        "I was a ferryman, up north",
+        "I was a ferryman on the Rhine",
         "I kept bees, if you can believe it",
         "I dug graves for a living",
-        "I was somebody's heir, once",
-        "I sang in taverns until my voice went",
+        "I was some baron's heir, once",
+        "I sang in ale-houses until my voice went",
         "I hunted wolves for the bounty",
         "I was a priest, and not a good one",
-        "I sailed on a whaler for nine years",
+        "I walked to Santiago and back, for another man's sins",
     ]);
     let what = pick(&[
         "Then the river froze and stayed frozen",
         "Then I killed a man over a goat",
         "Then my village got sick, and I didn't",
-        "Then the taxes came, twice in one year",
+        "Then the tithe came, twice in one year",
         "Then I fell in love with the wrong person's husband",
         "Then I woke up owing money to a duke",
         "Then I found something in the woods I won't describe",
-        "Then the war came through, going both ways",
+        "Then two kings made war through our barley",
     ]);
     let now = pick(&[
         "Now I walk. It's cheaper than drinking.",
@@ -498,7 +578,7 @@ mod tests {
         let step = |s: &Story, bag: &Inventory| s.objective(bag).map(|o| o.0).unwrap_or_default();
         assert!(step(&s, &bag).contains(&s.elder));
         s.met_elder = true;
-        assert!(step(&s, &bag).contains("ruin"));
+        assert!(step(&s, &bag).contains("chapel"));
         s.knows_camp = true;
         assert!(step(&s, &bag).contains(&s.chief));
         s.fate = Fate::Dead;

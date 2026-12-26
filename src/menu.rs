@@ -68,12 +68,11 @@ impl Creation {
                 beard: beard == 1,
                 cloth: CLOTHS[cloth],
                 outfit: match Background::ALL[background] {
-                    Background::Soldier => Outfit::Mail,
-                    Background::Thief => Outfit::Leather,
                     Background::Healer => Outfit::Robe,
                     Background::Miner => Outfit::Apron,
-                    Background::Woodcutter => Outfit::Tunic,
+                    _ => Outfit::Tunic,
                 },
+                helm: false,
             },
         }
     }
@@ -182,10 +181,9 @@ fn show_preview(
         commands.entity(entity).despawn();
     }
     let identity = creation.identity();
-    let held = identity.background.kit().equipped;
     let look = &identity.look;
     let yaw = (-(eye - feet).x).atan2(-(eye - feet).z) - 0.25;
-    let person = people::spawn(&mut commands, &mut meshes, &materials, look, feet, yaw, held);
+    let person = people::spawn(&mut commands, &mut meshes, &materials, look, feet, yaw, None);
     commands.entity(person).insert((Life, Preview));
 }
 

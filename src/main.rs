@@ -4,12 +4,14 @@ mod events;
 mod hud;
 mod interact;
 mod items;
+mod magic;
 mod menu;
 mod meshes;
 mod npc;
 mod people;
 mod player;
 mod playtest;
+mod sound;
 mod story;
 mod terrain;
 mod textures;
@@ -64,6 +66,8 @@ fn main() -> AppExit {
         people::plugin,
         player::plugin,
         interact::plugin,
+        magic::plugin,
+        sound::plugin,
         dialogue::plugin,
         events::plugin,
         hud::plugin,

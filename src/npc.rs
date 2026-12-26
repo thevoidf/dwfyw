@@ -54,6 +54,11 @@ pub enum Role {
     Innkeeper,
     Guard,
     Villager,
+    Priest,
+    Miller,
+    Merchant,
+    Townsfolk,
+    King,
     Chief,
     Bandit,
     RunawayLeader,
@@ -103,6 +108,9 @@ pub struct Npc {
 pub const VILLAGERS: u32 = 0;
 pub const RUNAWAYS: u32 = 1;
 pub const CAMP_GANG: u32 = 2;
+pub const CITY: u32 = 3;
+/// People living along the road. They only look after themselves.
+pub const WAYSIDE: u32 = 4;
 /// Groups from here on belong to random events.
 pub const FIRST_EVENT_GROUP: u32 = 10;
 
@@ -119,14 +127,28 @@ impl Spawner<'_, '_, '_> {
         let story = &mut *self.story;
         let bandit = matches!(role, Role::Chief | Role::Bandit | Role::Robber(_));
         let outfit = match role {
-            Role::Elder => Outfit::Robe,
-            Role::Smith | Role::Innkeeper => Outfit::Apron,
+            Role::Elder | Role::Priest | Role::King => Outfit::Robe,
+            Role::Smith | Role::Innkeeper | Role::Miller => Outfit::Apron,
             Role::Guard | Role::Chief | Role::Duelist(_) => Outfit::Mail,
             _ if bandit => Outfit::Leather,
             Role::Peddler | Role::Traveller if story.chance(0.5) => Outfit::Robe,
             _ => Outfit::Tunic,
         };
         let mut look = Look::random(&mut story.rng, outfit);
+        look.helm = role == Role::Guard;
+        match role {
+            Role::King => {
+                look.cloth = Vec3::new(0.30, 0.02, 0.025);
+                look.hair = Hair::Long;
+                look.beard = true;
+            }
+            Role::Priest => {
+                look.cloth = people::CLOTHS[5];
+                look.hair = Hair::Bald;
+            }
+            Role::Miller => look.cloth = Vec3::new(0.40, 0.37, 0.31),
+            _ => {}
+        }
         if role == Role::Elder {
             look.hair_color = people::HAIR_COLORS[4];
         }
@@ -138,7 +160,7 @@ impl Spawner<'_, '_, '_> {
         }
         let held = match role {
             Role::Chief => Some(Item::Greataxe),
-            Role::Guard | Role::Duelist(_) => Some(Item::IronSword),
+            Role::Guard | Role::Duelist(_) | Role::King => Some(Item::IronSword),
             Role::Bandit | Role::Robber(_) => Some(
                 [Item::Club, Item::Club, Item::Axe, Item::Dagger, Item::IronSword]
                     [story.rng.index(5)],
@@ -150,6 +172,7 @@ impl Spawner<'_, '_, '_> {
         };
         let health = match role {
             Role::Chief => 130.0,
+            Role::King => 160.0,
             Role::Guard | Role::Duelist(_) => 85.0,
             Role::Traveller => 75.0,
             _ if bandit => 48.0,
@@ -158,6 +181,8 @@ impl Spawner<'_, '_, '_> {
         let name = match role {
             Role::Elder => story.elder.clone(),
             Role::Chief => story.chief.clone(),
+            Role::King => story.king.clone(),
+            Role::Guard if group == CITY => "King's Guard".into(),
             Role::RunawayLeader => story.runaway.clone(),
             _ if group < FIRST_EVENT_GROUP => story.name(),
             _ => story.full_name(),
@@ -166,8 +191,13 @@ impl Spawner<'_, '_, '_> {
             _ if bandit && group >= FIRST_EVENT_GROUP => (Side::Bandit, Mind::Approach, 5.0),
             Role::Chief => (Side::Bandit, Mind::Stay, 0.0),
             Role::Bandit | Role::Robber(_) => (Side::Bandit, Mind::Roam, 7.0),
+            Role::King => (Side::Village, Mind::Stay, 0.0),
             Role::Smith => (Side::Village, Mind::Roam, 1.2),
-            Role::Elder | Role::Innkeeper => (Side::Village, Mind::Roam, 3.0),
+            Role::Priest | Role::Merchant => (Side::Village, Mind::Roam, 0.8),
+            Role::Miller => (Side::Village, Mind::Roam, 4.0),
+            Role::Townsfolk => (Side::Village, Mind::Roam, 11.0),
+            Role::Elder => (Side::Village, Mind::Roam, 3.0),
+            Role::Innkeeper => (Side::Village, Mind::Roam, 0.9),
             Role::Guard => (Side::Village, Mind::Roam, 14.0),
             Role::Villager => (Side::Village, Mind::Roam, 9.0),
             Role::RunawayLeader | Role::Runaway => (Side::Neutral, Mind::Roam, 2.0),
@@ -176,8 +206,12 @@ impl Spawner<'_, '_, '_> {
             _ => (Side::Neutral, Mind::Approach, 5.0),
         };
         let yaw = story.rng.range(0.0, TAU);
-        let quest =
-            (role == Role::Villager || role == Role::Innkeeper).then(|| story.add_quest(&name, at));
+        let troubled = match role {
+            Role::Villager | Role::Innkeeper | Role::Miller => true,
+            Role::Townsfolk => story.chance(0.4),
+            _ => false,
+        };
+        let quest = troubled.then(|| story.add_quest(&name, at));
         let npc = Npc {
             life: life_story(&mut story.rng),
             role,
@@ -228,7 +262,9 @@ fn populate(
     let doors = world::doorsteps();
     for i in 0..2 {
         let at = buildings.spot("inn", "keeper", world::inn(i)).translation;
-        spawner.person(Role::Innkeeper, at, VILLAGERS);
+        spawner.person(Role::Innkeeper, at, WAYSIDE);
+        let at = buildings.spot("mill", "miller", world::mill(i)).translation;
+        spawner.person(Role::Miller, on_ground(at.x, at.z), WAYSIDE);
     }
     spawner.person(Role::Elder, doors[0], VILLAGERS);
     let anvil = buildings.spot("smithy", "smith", world::smithy()).translation;
@@ -242,6 +278,30 @@ fn populate(
         let at = on_ground(door.x, door.z);
         spawner.person(Role::Villager, at, VILLAGERS);
     }
+    let priest = buildings.spot("church", "priest", world::church()).translation;
+    spawner.person(Role::Priest, priest, VILLAGERS);
+
+    let throne = buildings.spot("keep", "throne", world::keep());
+    let king = spawner.person(Role::King, throne * Vec3::new(0.0, 0.05, 1.0), CITY);
+    post(spawner.commands, king, throne * Vec3::Z * 9.0);
+    for (model, at) in [("gatehouse", world::gatehouse()), ("keep", world::keep())] {
+        for spot in ["guard0", "guard1"] {
+            let place = buildings.spot(model, spot, at).translation;
+            let guard = spawner.person(Role::Guard, place, CITY);
+            post(spawner.commands, guard, at * Vec3::Z * 30.0);
+        }
+    }
+    for at in world::city_stalls() {
+        let seller = buildings.spot("stall", "seller", at).translation;
+        let seller = spawner.person(Role::Merchant, on_ground(seller.x, seller.z), CITY);
+        post(spawner.commands, seller, at * Vec3::Z * 5.0);
+    }
+    for i in 0..9 {
+        let x = terrain::CITY.center.x - 32.0 + i as f32 * 5.2;
+        let z = if i % 2 == 0 { 1.8 } else { -1.8 };
+        spawner.person(Role::Townsfolk, on_ground(x, z), CITY);
+    }
+
     spawner.person(Role::RunawayLeader, world::ruin_inside(-0.4, 0.2), RUNAWAYS);
     for i in 0..1 + spawner.story.rng.index(3) {
         spawner.person(Role::Runaway, world::ruin_inside(-1.8 + i as f32 * 1.6, -1.0), RUNAWAYS);
@@ -251,6 +311,15 @@ fn populate(
         let p = CAMP.center + Vec2::from_angle(i as f32 * 1.3) * 3.6;
         spawner.person(Role::Bandit, on_ground(p.x, p.y), CAMP_GANG);
     }
+}
+
+/// Gives someone a place to stand, looking towards a point.
+fn post(commands: &mut Commands, who: Entity, towards: Vec3) {
+    commands.entity(who).queue(move |mut entity: EntityWorldMut| {
+        let at = entity.get::<Transform>().unwrap().translation;
+        entity.get_mut::<Character>().unwrap().face(towards - at);
+        entity.get_mut::<Npc>().unwrap().mind = Mind::Stay;
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -580,7 +649,7 @@ fn react(
             }
             if side == Side::Village {
                 story.crimes += 1;
-                notices.push("The village saw that");
+                notices.push("People will hear of that");
             }
         }
         // Their companions join in.
@@ -664,8 +733,7 @@ fn react(
                 }
                 Side::Village => {
                     story.crimes += 3;
-                    let village = story.village.clone();
-                    story.note(format!("I killed {name}. {village} won't forgive that."));
+                    story.note(format!("I killed {name}. That won't be forgiven."));
                 }
                 _ => story.kills += 1,
             }

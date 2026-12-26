@@ -6,6 +6,7 @@ use crate::{
     buildings::Buildings,
     interact::{Choppable, Loot, Mineable, Pickup},
     items::{Item, ItemModels, Station},
+    magic::Spell,
     meshes::{self, MeshBuilder, TreeKind},
     story::Story,
     terrain::{
@@ -57,14 +58,15 @@ pub struct Models {
     rocks: Vec<Handle<Mesh>>,
     ores: Vec<Handle<Mesh>>,
     pub stump: Handle<Mesh>,
-    flames: Handle<Mesh>,
+    pub flames: Handle<Mesh>,
     /// A small bit of debris.
     pub speck: Handle<Mesh>,
 }
 
 struct TreeHandles {
     wood: Handle<Mesh>,
-    leaves: Option<Handle<Mesh>>,
+    /// From close by, and from far away.
+    leaves: Option<[Handle<Mesh>; 2]>,
     height: f32,
 }
 
@@ -92,7 +94,10 @@ fn create_assets(
                 let model = meshes::tree(kind, &mut rng);
                 TreeHandles {
                     wood: meshes.add(model.wood),
-                    leaves: model.leaves.map(|m| meshes.add(m)),
+                    leaves: model
+                        .leaves
+                        .zip(model.far_leaves)
+                        .map(|(a, b)| [a, b].map(|m| meshes.add(m))),
                     height: model.height,
                 }
             });
@@ -245,11 +250,25 @@ fn spawn_trees(mut commands: Commands, materials: Res<Materials>, models: Res<Mo
             if let Some(leaves) = &model.leaves {
                 let material =
                     if kind == TreeKind::Pine { &materials.needles } else { &materials.leaves };
-                commands.spawn((
-                    Mesh3d(leaves.clone()),
-                    MeshMaterial3d(material.clone()),
-                    ChildOf(tree),
-                ));
+                let swap = 38.0..50.0;
+                let near = VisibilityRange {
+                    start_margin: 0.0..0.0,
+                    end_margin: swap.clone(),
+                    use_aabb: false,
+                };
+                let far = VisibilityRange {
+                    start_margin: swap,
+                    end_margin: 2000.0..2000.0,
+                    use_aabb: false,
+                };
+                for (mesh, range) in leaves.iter().zip([near, far]) {
+                    commands.spawn((
+                        Mesh3d(mesh.clone()),
+                        MeshMaterial3d(material.clone()),
+                        range,
+                        ChildOf(tree),
+                    ));
+                }
             }
         }
     }
@@ -319,6 +338,14 @@ pub fn spawn_item(
         .id()
 }
 
+/// Belongs to someone, who won't like to see it taken.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owned {
+    Smith,
+    Church,
+    Household,
+}
+
 fn scatter_items(mut commands: Commands, models: Res<ItemModels>, mut story: ResMut<Story>) {
     let rng = &mut story.rng;
     let mut scatter = |item: Item, count: usize, fits: &dyn Fn(f32, f32) -> bool| {
@@ -350,6 +377,8 @@ fn scatter_items(mut commands: Commands, models: Res<ItemModels>, mut story: Res
     scatter(Item::Herb, 80, &green);
     scatter(Item::Flower, 90, &|x, z| !wooded(x, z) && green(x, z));
     scatter(Item::Stone, 110, &|_, _| true);
+    // Fallen branches, for a first club or axe.
+    scatter(Item::Wood, 60, &|x, z| terrain::forest(x, z) > 0.25);
 }
 
 /// The grass around the camera. There is too much to have all of it at once,
@@ -506,6 +535,17 @@ pub fn keep() -> Transform {
 
 pub fn gatehouse() -> Transform {
     facing(CITY.center - Vec2::new(43.0, 0.0), Vec2::NEG_X)
+}
+
+/// Where merchants sell in the city.
+pub fn city_stalls() -> [Transform; 4] {
+    [
+        (9.0, -7.5, Vec2::Y),
+        (9.0, 7.5, Vec2::NEG_Y),
+        (-24.0, 16.2, Vec2::NEG_Y),
+        (-2.0, -16.2, Vec2::Y),
+    ]
+    .map(|(x, z, way)| facing(CITY.center + Vec2::new(x, z), way))
 }
 
 /// The camp, turned so that +Z faces the way in.
@@ -843,13 +883,8 @@ fn build_city(
     let square = |x: f32, z: f32, way: Vec2| facing(CITY.center + Vec2::new(x, z), way);
     b.put("shrine", "Stone Cross", square(9.5, 0.0, Vec2::NEG_X));
     b.put("well", "Well", square(8.5, 13.5, Vec2::X));
-    for (x, z, way) in [
-        (9.0, -7.5, Vec2::Y),
-        (9.0, 7.5, Vec2::NEG_Y),
-        (-24.0, 16.2, Vec2::NEG_Y),
-        (-2.0, -16.2, Vec2::Y),
-    ] {
-        b.put("stall", "Stall", square(x, z, way));
+    for at in city_stalls() {
+        b.put("stall", "Stall", at);
     }
     for (x, z) in [(-36.5, 6.5), (-36.0, 7.4), (8.0, -14.0), (13.0, 15.0), (12.3, 15.4)] {
         b.put("barrel", "Barrel", square(x, z, Vec2::X));
@@ -870,11 +905,13 @@ fn stock_places(
     mut story: ResMut<Story>,
 ) {
     let mut items = Vec::new();
-    let mut lay = |rng: &mut Rng, model: &str, spot: &str, at: Transform, things: &[Item]| {
+    let household = Some(Owned::Household);
+    let mut lay = |rng: &mut Rng, model, spot, at, things: &[Item], owner| {
         let top = buildings.spot(model, spot, at);
         for (i, z) in [-0.45, -0.1, 0.35].into_iter().enumerate() {
             let item = if things.len() == 3 { things[i] } else { things[rng.index(things.len())] };
-            items.push((item, top * Vec3::new(rng.range(-0.12, 0.12), 0.0, z)));
+            let at = Transform::from_translation(top * Vec3::new(rng.range(-0.12, 0.12), 0.0, z));
+            items.push((item, at, owner));
         }
     };
     let supper =
@@ -882,11 +919,11 @@ fn stock_places(
     let rng = &mut story.rng;
     for i in 0..COTTAGES.len() {
         let (model, at) = cottage(i);
-        lay(rng, model, "table", at, &supper);
+        lay(rng, model, "table", at, &supper, household);
     }
     for i in 0..2 {
         for spot in ["table0", "table1", "counter"] {
-            lay(rng, "inn", spot, inn(i), &supper);
+            lay(rng, "inn", spot, inn(i), &supper, household);
         }
         lay(
             rng,
@@ -894,14 +931,50 @@ fn stock_places(
             "table",
             forsaken(i),
             &[Item::Mug, Item::Pot, Item::Mushroom, Item::Coin],
+            None,
         );
     }
     for spot in ["table0", "table1"] {
-        lay(rng, "keep", spot, keep(), &supper);
+        lay(rng, "keep", spot, keep(), &supper, household);
     }
-    lay(rng, "smithy", "table", smithy(), &[Item::IronIngot, Item::Mug, Item::IronOre]);
-    for (item, at) in items {
-        spawn_item(&mut commands, &models, item, Transform::from_translation(at));
+    lay(
+        rng,
+        "smithy",
+        "table",
+        smithy(),
+        &[Item::IronIngot, Item::Mug, Item::IronOre],
+        Some(Owned::Smith),
+    );
+    // Arms on the smith's rack and stand, and books in the church.
+    let mut set = |item, model, spot, at, offset, turn, owner| {
+        let place = buildings.spot(model, spot, at);
+        items.push((
+            item,
+            place * Transform::from_translation(offset).with_rotation(turn),
+            Some(owner),
+        ));
+    };
+    let lean = Quat::from_rotation_x(-0.12);
+    for (i, item) in [Item::IronSword, Item::Dagger, Item::Axe].into_iter().enumerate() {
+        let along = Vec3::new(0.0, 0.0, i as f32 * 0.3 - 0.3);
+        set(item, "smithy", "rack", smithy(), along, lean, Owned::Smith);
+    }
+    let flat = Quat::IDENTITY;
+    set(Item::Gambeson, "smithy", "armour", smithy(), Vec3::NEG_Y * 0.36, flat, Owned::Smith);
+    let aside = Vec3::new(0.0, 0.42, 0.0);
+    set(Item::IronHelm, "smithy", "armour", smithy(), aside, flat, Owned::Smith);
+    let (fire, mend, gust) = (Spell::Fire, Spell::Mend, Spell::Gust);
+    set(Item::Book(fire), "church", "lectern", church(), Vec3::ZERO, flat, Owned::Church);
+    for (spell, x) in [(mend, -0.45), (gust, 0.45)] {
+        let turn = Quat::from_rotation_y(x * 0.6);
+        let at = Vec3::new(x, 0.0, 0.05);
+        set(Item::Book(spell), "church", "altar", church(), at, turn, Owned::Church);
+    }
+    for (item, at, owner) in items {
+        let item = spawn_item(&mut commands, &models, item, at);
+        if let Some(owner) = owner {
+            commands.entity(item).insert(owner);
+        }
     }
 
     // The chest behind the chief holds what they took from the village.

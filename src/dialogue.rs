@@ -5,6 +5,7 @@ use crate::{
     Screen,
     interact::{Health, InteractSystems, Target},
     items::{Inventory, Item, ItemModels},
+    magic::Spell,
     npc::{CAMP_GANG, Mind, Npc, Role, Side},
     people::Character,
     player::{Controls, Notices, Panel, Player},
@@ -61,6 +62,12 @@ pub enum Choice {
     PayChief,
     UseSecret,
     JoinGang,
+    // Help for someone who has nothing
+    AskArms,
+    AskBooks,
+    // The king
+    AskGuards,
+    AskHonour,
     // Chance meetings
     Pay,
     Refuse,
@@ -80,6 +87,8 @@ pub enum Effect {
     /// An ambush springs around the player.
     Ambush,
     Place(Item, Vec3),
+    /// Two of the king's guards go along with the player.
+    Escort,
 }
 
 /// Everything a conversation can read and change.
@@ -101,12 +110,16 @@ pub enum Next {
     End(String),
 }
 
-const RUMOURS: [&str; 10] = [
-    "They say the old ruin is never empty for long. This time it's people. Usually.",
+const RUMOURS: [&str; 14] = [
+    "They say the old chapel is never empty for long. This time it's people. Usually.",
     "A pedlar was here with a two-headed calf. Both heads hated him.",
     "Don't pick mushrooms where the trees have died. Or do, and tell me what you see.",
     "The bandits let you walk right into their camp, if you keep your weapon down.",
     "There's iron in the hills, orange as rust. You'll want a pickaxe.",
+    "Follow the road east, past the mills, and you'll see the castle. You can't miss it. It won't let you.",
+    "The priest has three books that aren't about God. He says anyone may read them. Hardly anyone can.",
+    "The miller's thumb weighs a pound. You'll see it when he weighs your flour.",
+    "Nobody lives in the empty houses by the road. Ask yourself who told you that.",
     "My cousin beat a duelist on the road and won his boots. They didn't fit.",
     "Someone lying hurt by the road might be hurt. Might be waiting.",
     "Bring the smith's forge some ore and wood, and you can beat out your own blade.",
@@ -116,6 +129,17 @@ const RUMOURS: [&str; 10] = [
 
 const SMITH_WARES: [Item; 5] =
     [Item::Axe, Item::Dagger, Item::IronPickaxe, Item::IronSword, Item::IronIngot];
+const SMITH_ARMOR: [Item; 3] = [Item::Gambeson, Item::IronHelm, Item::MailHauberk];
+const CITY_WARES: [Item; 8] = [
+    Item::IronSword,
+    Item::Gambeson,
+    Item::IronHelm,
+    Item::MailHauberk,
+    Item::Bandage,
+    Item::Book(Spell::Fire),
+    Item::Book(Spell::Mend),
+    Item::Book(Spell::Gust),
+];
 const INN_WARES: [Item; 4] = [Item::Bread, Item::Apple, Item::Stew, Item::Bandage];
 const PEDDLER_WARES: [Item; 5] =
     [Item::Bandage, Item::Dagger, Item::Greataxe, Item::Stew, Item::StonePickaxe];
@@ -139,13 +163,15 @@ impl Scene<'_> {
         self.bag.weapon().damage / 60.0
     }
 
-    fn wares(&self) -> &'static [Item] {
-        match self.npc.role {
-            Role::Smith => &SMITH_WARES,
+    fn wares(&self) -> Vec<Item> {
+        let wares: &[Item] = match self.npc.role {
+            Role::Smith => return [&SMITH_WARES[..], &SMITH_ARMOR[..]].concat(),
+            Role::Merchant => &CITY_WARES,
             Role::Innkeeper => &INN_WARES,
             Role::Peddler => &PEDDLER_WARES,
             _ => &[],
-        }
+        };
+        wares.to_vec()
     }
 
     /// The first thing they say.
@@ -176,7 +202,21 @@ impl Scene<'_> {
             ),
             Role::Elder => "Any news? No. I can see it in your face.".into(),
             Role::Smith => "Mind the sparks. Forge is free to use, if you clean up after. Nobody ever does.".into(),
-            Role::Innkeeper => format!("Welcome to {village}'s finest inn. Its only inn. Sit anywhere that holds you."),
+            Role::Innkeeper => "Come in, come in. Finest inn on this road. The other one says so too. Sit anywhere that holds you.".into(),
+            Role::Priest => "God keep you. Wipe your feet. The books on the altar bite, but only the proud.".into(),
+            Role::Miller => "Speak up! Thirty years beside the stones. I hear with my knees now.".into(),
+            Role::Merchant => "Cloth from Flanders, steel from Cologne, books from God knows where. Look, friend, look.".into(),
+            Role::Townsfolk => self.story.pick(&[
+                "Mind the gutter. And the windows. Mostly the windows.",
+                "You came through the forest? Alone? And you still have your boots?",
+                "The king's walls keep us safe. The king's taxes keep us thin.",
+                "Fresh from the country. I can smell it. No, I like it.",
+            ]).into(),
+            Role::King if self.story.knighted => format!("Our knight returns. Rise, {me}. The floor is cold, I know. I have knelt on it."),
+            Role::King => format!(
+                "You stand before {}, by the grace of God lord of {} and of the road you came by. You may speak. Briefly.",
+                self.story.king, self.story.city
+            ),
             Role::Guard => self.story.pick(&[
                 "Keep that weapon low and we'll get along.",
                 "Quiet today. I hate it when it's quiet.",
@@ -281,7 +321,7 @@ impl Scene<'_> {
                     o.push(option(format!("Give me the {relic} and nobody bleeds."), Demand));
                 }
                 if self.coins() >= 80 {
-                    o.push(option("80 coins, and you all leave this valley. [Pay]", PayChief));
+                    o.push(option("80 coins, and you all leave this forest. [Pay]", PayChief));
                 }
                 if story.secret_known {
                     o.push(option(
@@ -297,6 +337,21 @@ impl Scene<'_> {
             Role::RunawayLeader => {
                 if !story.knows_camp || !story.secret_known {
                     o.push(option("What do you know about the bandits?", AskCamp));
+                }
+            }
+            Role::Smith if !story.armed => {
+                o.push(option("I've nothing. Not even a knife.", AskArms));
+            }
+            Role::Priest if !story.lettered => {
+                o.push(option("What do the books say?", AskBooks));
+            }
+            Role::King => {
+                if story.met_elder && !story.backed && story.fate == Fate::AtLarge {
+                    let village = &story.village;
+                    o.push(option(format!("Bandits robbed {village}. Lend me men."), AskGuards));
+                }
+                if story.relic_returned && !story.knighted {
+                    o.push(option("I have served your people. I ask to be a knight.", AskHonour));
                 }
             }
             _ => {}
@@ -349,8 +404,8 @@ impl Scene<'_> {
     fn shop(&self) -> Options {
         let mut o: Options = self
             .wares()
-            .iter()
-            .map(|&item| {
+            .into_iter()
+            .map(|item| {
                 option(format!("{} - {} coins", item.name(), item.price()), Choice::Buy(item))
             })
             .collect();
@@ -362,7 +417,7 @@ impl Scene<'_> {
         let mut o: Options = self
             .bag
             .iter()
-            .filter(|&(item, _)| item.price() > 0 && self.bag.equipped != Some(item))
+            .filter(|&(item, _)| item.price() > 0 && !self.bag.using(item))
             .take(8)
             .map(|(item, count)| {
                 let price = (item.price() / 2).max(1);
@@ -411,6 +466,8 @@ impl Scene<'_> {
             Life => {
                 let line = match self.npc.role {
                     Role::Elder => format!("I've buried two husbands and one well. {village} is what's left, and I'm stubborn about it."),
+                    Role::King => "I was nine when they put the crown on me. It fell over my eyes. I have been pushing it back up ever since.".into(),
+                    Role::Priest => "I copied books for twenty years. One day I read what I was copying. So they sent me here.".into(),
                     Role::Chief => "I'm the one who eats last and sleeps least. People call that being in charge.".into(),
                     Role::RunawayLeader => format!("{}. That's all of it.", self.story.plight),
                     Role::Fugitive { thief: true } => "I may have borrowed their purse. While they slept. All right, I robbed them. They robbed it first!".into(),
@@ -554,7 +611,7 @@ impl Scene<'_> {
                 );
                 if self.story.met_elder {
                     return Menu(
-                        line + " There are people hiding in the old ruin, west through the woods. They'll know where the camp is.",
+                        line + " There are people hiding in the old chapel, north of the forest road. They'll know where the camp is.",
                     );
                 }
                 Offer(
@@ -570,7 +627,7 @@ impl Scene<'_> {
                 self.story.met_elder = true;
                 self.story.note(format!("{chief} stole the {relic} from {village}. The people in the old ruin may know where to find the camp."));
                 self.notices.push("New objective".into());
-                Menu("There are people hiding in the old ruin, west through the woods. They came from the bandits' side of the valley. Start there. And bring it back however you like. I won't ask.".into())
+                Menu("There are people hiding in the old chapel, a ruin north of the forest road. They came from the bandits' side of the woods. Start there. And bring it back however you like. I won't ask.".into())
             }
             ReturnRelic => {
                 self.bag.take(self.story.relic, 1);
@@ -578,7 +635,7 @@ impl Scene<'_> {
                 self.npc.opinion += 100;
                 let how = match self.story.fate {
                     Fate::Dead => {
-                        format!("{chief} is dead, and the valley sleeps with its doors open.")
+                        format!("{chief} is dead, and the village sleeps with its doors open.")
                     }
                     Fate::Gone => format!("{chief} is gone, and hardly any blood was spilled."),
                     Fate::Joined => format!("Nobody asks how a friend of {chief} came by it."),
@@ -602,10 +659,10 @@ impl Scene<'_> {
                 let trust = self.npc.opinion >= 30;
                 if !self.story.knows_camp {
                     self.story.knows_camp = true;
-                    self.story.note(format!("The bandits camp in the southwest woods. {} knows more, but doesn't trust me yet.", self.npc.name));
+                    self.story.note(format!("The bandits camp in the woods south of the road. {} knows more, but doesn't trust me yet.", self.npc.name));
                     self.notices.push("The camp is marked".into());
                     if !trust {
-                        return Menu("Their camp is southwest of here, behind stakes. They'll let you in if you don't swing at anyone. There's more I could say, but not to a stranger. Not on an empty stomach.".into());
+                        return Menu("Their camp is due south, across the road, behind stakes. They'll let you in if you don't swing at anyone. There's more I could say, but not to a stranger. Not on an empty stomach.".into());
                     }
                 }
                 if trust {
@@ -633,7 +690,7 @@ impl Scene<'_> {
                     self.effects.push(Effect::Depart);
                     self.story
                         .note(format!("{chief} looked me in the eye, and gave up the {relic}."));
-                    End("You mean it, don't you? Damn. I'm too old for people who mean it. Here. We're done with this valley.".into())
+                    End("You mean it, don't you? Damn. I'm too old for people who mean it. Here. We're done with this forest.".into())
                 } else {
                     self.effects.push(Effect::Attack);
                     End("Then somebody bleeds.".into())
@@ -690,6 +747,41 @@ impl Scene<'_> {
                     self.effects.push(Effect::Attack);
                     End("Yes. Yes, I do.".into())
                 }
+            }
+            AskArms => {
+                self.story.armed = true;
+                self.npc.opinion += 10;
+                self.story
+                    .note("The smith let me take arms off the rack, and armour off the stand.");
+                self.notices.push("You may take the arms and armour in the smithy".into());
+                Menu("Look at you. Take what's on the rack, and the gambeson and helm off the stand. They were my brother's. He's past needing them. Pay me by not dying where I can see it.".into())
+            }
+            AskBooks => {
+                self.story.lettered = true;
+                self.npc.opinion += 10;
+                self.story
+                    .note("The priest lets me read the books in the church. They teach magic.");
+                self.notices.push("You may take the books in the church".into());
+                Menu("Fire, flesh and wind. A monk wrote them, and then the bishop burned the monk, which I call ungrateful. Take them. Read slowly. The words do the rest, whoever you are.".into())
+            }
+            AskGuards => {
+                self.story.backed = true;
+                self.effects.push(Effect::Escort);
+                self.story.note(format!(
+                    "{} heard me out, and lent me two guards against {chief}.",
+                    self.story.king
+                ));
+                End("On my road? In my forest? Take two of my guard. Bring them back, or bring me a very good story.".into())
+            }
+            AskHonour => {
+                self.story.knighted = true;
+                self.pay_reward(Item::MailHauberk, 1);
+                self.pay_reward(Item::Coin, 100);
+                let king = self.story.king.clone();
+                self.story.note(format!("I knelt before {king}, and got up a knight."));
+                Menu(format!(
+                    "Kneel. In the name of God and Saint George, I dub thee knight. Be brave, {me}. Be kind when brave is no use. Now get up, people are staring."
+                ))
             }
             Duel => {
                 self.npc.foe = None;
@@ -890,6 +982,17 @@ fn choose(
                     }
                 }
             }
+            Effect::Escort => {
+                let guards = npcs.iter_mut().filter(|(_, npc, _, body)| {
+                    npc.role == Role::Guard && npc.group == group && !body.dead
+                });
+                for (_, mut npc, ..) in guards.take(2) {
+                    npc.side = Side::Friend;
+                    npc.mind = Mind::Follow;
+                    story.friends += 1;
+                }
+                out.notices.push("Two of the king's guards join you");
+            }
             Effect::Ambush => out.ambush.spring_trap = true,
             Effect::Place(item, at) => {
                 world::spawn_item(
@@ -991,6 +1094,11 @@ mod tests {
             (Role::Innkeeper, Side::Village),
             (Role::Guard, Side::Village),
             (Role::Villager, Side::Village),
+            (Role::Priest, Side::Village),
+            (Role::Miller, Side::Village),
+            (Role::Merchant, Side::Village),
+            (Role::Townsfolk, Side::Village),
+            (Role::King, Side::Village),
             (Role::Chief, Side::Bandit),
             (Role::Bandit, Side::Bandit),
             (Role::RunawayLeader, Side::Neutral),
@@ -1053,6 +1161,30 @@ mod tests {
                 Next::End(_) => None,
             }
         }
+    }
+
+    #[test]
+    fn someone_with_nothing_is_helped_to_arms_and_books() {
+        let mut w = World::new(4, Role::Smith, Side::Village);
+        assert!(!w.story.may_take(crate::world::Owned::Smith));
+        assert!(w.can_say(Choice::AskArms));
+        w.say(Choice::AskArms);
+        assert!(w.story.may_take(crate::world::Owned::Smith));
+        w.npc = test_npc(Role::Priest, Side::Village);
+        w.say(Choice::AskBooks);
+        assert!(w.story.may_take(crate::world::Owned::Church));
+    }
+
+    #[test]
+    fn the_king_helps_against_bandits_and_rewards_service() {
+        let mut w = World::new(4, Role::King, Side::Village);
+        assert!(!w.can_say(Choice::AskGuards) && !w.can_say(Choice::AskHonour));
+        w.story.met_elder = true;
+        assert_eq!(w.say(Choice::AskGuards).0, [Effect::Escort]);
+        w.story.relic_returned = true;
+        assert!(!w.can_say(Choice::AskGuards) && w.can_say(Choice::AskHonour));
+        w.say(Choice::AskHonour);
+        assert!(w.story.knighted && w.bag.count(Item::MailHauberk) == 1);
     }
 
     #[test]

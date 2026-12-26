@@ -212,6 +212,26 @@ impl MeshBuilder {
         self.triangle(first, first + 2, first + 3);
     }
 
+    /// Foliage for far away: a third of the cards, each as big as three.
+    fn thinned(&self) -> Self {
+        let mut far = Self::default();
+        for card in (0..self.positions.len() / 4).step_by(3) {
+            let corners = card * 4..card * 4 + 4;
+            let at = |i: usize| Vec3::from(self.positions[i]);
+            let middle = corners.clone().map(at).sum::<Vec3>() / 4.0;
+            let first = far.positions.len() as u32;
+            for i in corners {
+                far.positions.push((middle + (at(i) - middle) * 1.65).into());
+                far.normals.push(self.normals[i]);
+                far.colors.push(self.colors[i]);
+                far.uvs.push(self.uvs[i]);
+            }
+            far.triangle(first, first + 1, first + 2);
+            far.triangle(first, first + 2, first + 3);
+        }
+        far
+    }
+
     fn crown(&mut self, center: Vec3, radii: Vec3, cards: usize, palette: &[Vec3], rng: &mut Rng) {
         for _ in 0..cards {
             let out = rng.direction();
@@ -285,6 +305,8 @@ impl TreeKind {
 pub struct TreeModel {
     pub wood: Mesh,
     pub leaves: Option<Mesh>,
+    /// The same crown with fewer leaves, for a distance.
+    pub far_leaves: Option<Mesh>,
     pub height: f32,
 }
 
@@ -393,6 +415,7 @@ pub fn tree(kind: TreeKind, rng: &mut Rng) -> TreeModel {
     }
     TreeModel {
         wood: wood.build(),
+        far_leaves: (!leaves.is_empty()).then(|| leaves.thinned().build_plain()),
         leaves: (!leaves.is_empty()).then(|| leaves.build_plain()),
         height,
     }
