@@ -210,12 +210,17 @@ fn mutter(
             if *wait > 0.0 || virtual_time.is_paused() {
                 return;
             }
-            *wait = sounds.rng.range(2.5, 8.0);
             let near = npcs.iter().filter(|(_, npc, body, at)| {
                 !body.dead && npc.foe.is_none() && at.translation.distance(me.translation) < 11.0
             });
             let near: Vec<Entity> = near.map(|n| n.0).collect();
-            (!near.is_empty()).then(|| near[sounds.rng.index(near.len())])
+            if near.is_empty() {
+                // Look again soon, so that nobody passes by in silence.
+                *wait = 0.5;
+                return;
+            }
+            *wait = sounds.rng.range(2.5, 8.0);
+            Some(near[sounds.rng.index(near.len())])
         }
     };
     let Some((_, npc, _, at)) = speaker.and_then(|who| npcs.get(who).ok()) else { return };

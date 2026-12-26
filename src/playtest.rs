@@ -26,6 +26,8 @@ use avian3d::{
     prelude::{LinearVelocity, SpatialQuery, SpatialQueryFilter},
 };
 use bevy::{
+    app::ScheduleRunnerPlugin,
+    camera::{ImageRenderTarget, RenderTarget, ShadowLodOrigin},
     diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin},
     ecs::system::SystemParam,
     input::{
@@ -34,10 +36,13 @@ use bevy::{
         mouse::AccumulatedMouseMotion,
     },
     prelude::*,
-    render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
-    window::{PresentMode, PrimaryWindow, WindowOccluded},
+    render::{
+        render_resource::TextureFormat,
+        view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
+    },
+    window::{PresentMode, PrimaryWindow},
 };
-use std::{f32::consts::PI, path::PathBuf};
+use std::{f32::consts::PI, path::PathBuf, time::Duration};
 
 type Step = Box<dyn FnMut(&mut Hands, f32) -> bool + Send + Sync>;
 
@@ -55,11 +60,18 @@ pub struct Playtest {
     steps_heard: u32,
     row: usize,
     count: u32,
-    /// Whether something covers the window. The system draws nothing then.
-    covered: bool,
+    /// What the camera draws on when there is no window.
+    picture: Option<Handle<Image>>,
 }
 
-pub fn plugin(dir: PathBuf, scenario: &str) -> impl Plugin {
+impl Playtest {
+    fn screenshot(&self) -> Screenshot {
+        // Comes out black if another window covers this one.
+        self.picture.clone().map_or_else(Screenshot::primary_window, Screenshot::image)
+    }
+}
+
+pub fn plugin(dir: PathBuf, scenario: &str, show: bool) -> impl Plugin {
     let mut script = Script::default();
     create_character(&mut script);
     match scenario {
@@ -74,31 +86,47 @@ pub fn plugin(dir: PathBuf, scenario: &str) -> impl Plugin {
         "views" => views(&mut script),
         _ => panic!("unknown scenario {scenario}"),
     }
+    let full = scenario == "views";
     let steps = std::sync::Mutex::new(Some(script.0));
     move |app: &mut App| {
         std::fs::create_dir_all(&dir).expect("can't create the screenshot folder");
         let steps = steps.lock().unwrap().take().unwrap();
-        // Uncapped, so that the frame rate shows how much headroom there is.
-        app.add_systems(Startup, |mut window: Single<&mut Window>| {
-            window.present_mode = PresentMode::AutoNoVsync;
-        })
-        // Nobody wants to listen to all of this.
-        .insert_resource(Loudness(0.0))
-        .insert_resource(Seed(Some(2024)))
-        .insert_resource(Playtest {
-            dir: dir.clone(),
-            steps,
-            at: 0,
-            elapsed: 0.0,
-            failures: 0,
-            subject: None,
-            steps_heard: 0,
-            row: 0,
-            count: 0,
-            covered: false,
-        })
-        .add_systems(First, notice_cover)
-        .add_systems(PreUpdate, run.after(InputSystems).run_if(not(in_state(Screen::Loading))));
+        if show {
+            app.add_systems(Startup, |mut window: Single<&mut Window>| {
+                // Uncapped, so that the frame rate shows how much headroom there is.
+                window.present_mode = PresentMode::AutoNoVsync;
+            });
+        } else {
+            // Only the frame times need full size and speed. Everything else
+            // leaves most of the computer to whoever is using it.
+            let pause = if full { Duration::ZERO } else { Duration::from_secs_f64(1.0 / 60.0) };
+            app.add_plugins(ScheduleRunnerPlugin::run_loop(pause)).add_systems(
+                PostStartup,
+                move |commands: Commands,
+                      images: ResMut<Assets<Image>>,
+                      test: ResMut<Playtest>,
+                      camera: Single<Entity, With<Camera3d>>| {
+                    draw_in_memory(commands, images, test, *camera, full);
+                },
+            );
+        }
+        app
+            // Nobody wants to listen to all of this.
+            .insert_resource(Loudness(0.0))
+            .insert_resource(Seed(Some(2024)))
+            .insert_resource(Playtest {
+                dir: dir.clone(),
+                steps,
+                at: 0,
+                elapsed: 0.0,
+                failures: 0,
+                subject: None,
+                steps_heard: 0,
+                row: 0,
+                count: 0,
+                picture: None,
+            })
+            .add_systems(PreUpdate, run.after(InputSystems).run_if(not(in_state(Screen::Loading))));
     }
 }
 
@@ -218,11 +246,24 @@ impl Hands<'_, '_> {
     }
 }
 
-fn notice_cover(mut changes: MessageReader<WindowOccluded>, mut test: ResMut<Playtest>) {
-    for change in changes.read() {
-        test.covered = change.occluded;
-        println!("  the window is {}", if change.occluded { "covered" } else { "in view" });
-    }
+fn draw_in_memory(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    mut test: ResMut<Playtest>,
+    camera: Entity,
+    full: bool,
+) {
+    let scale = if full { 2 } else { 1 };
+    let format = TextureFormat::Rgba8UnormSrgb;
+    let picture = Image::new_target_texture(1280 * scale, 720 * scale, format, None);
+    let handle = images.add(picture);
+    test.picture = Some(handle.clone());
+    let target = ImageRenderTarget { handle, scale_factor: 1.0 };
+    commands.entity(camera).insert((
+        RenderTarget::Image(target),
+        IsDefaultUiCamera,
+        ShadowLodOrigin,
+    ));
 }
 
 /// One bad number anywhere in a frame can turn all of it black.
@@ -230,8 +271,7 @@ fn not_black(shot: On<ScreenshotCaptured>, mut test: ResMut<Playtest>) {
     let bytes = shot.image.data.as_deref().unwrap_or_default();
     let lit = bytes.chunks_exact(4).step_by(97).filter(|p| p[..3].iter().any(|&c| c > 12)).count();
     if lit * 97 * 4 * 20 < bytes.len() {
-        let why = if test.covered { ", as the window was covered: run it again" } else { "" };
-        println!("FAIL a picture is black{why}");
+        println!("FAIL a picture is black");
         test.failures += 1;
     }
 }
@@ -271,10 +311,7 @@ impl Script {
     fn shot(&mut self, name: &'static str) {
         self.once(move |h| {
             let path = h.test.dir.join(format!("{name}.png"));
-            h.commands
-                .spawn(Screenshot::primary_window())
-                .observe(save_to_disk(path))
-                .observe(not_black);
+            h.commands.spawn(h.test.screenshot()).observe(save_to_disk(path)).observe(not_black);
         });
         self.wait(0.15);
     }
@@ -801,7 +838,7 @@ fn arms(s: &mut Script) {
             if shots == 1 {
                 let path = h.test.dir.join("5-fire.png");
                 h.commands
-                    .spawn(Screenshot::primary_window())
+                    .spawn(h.test.screenshot())
                     .observe(save_to_disk(path))
                     .observe(not_black);
             }
@@ -905,7 +942,6 @@ fn doors(s: &mut Script) {
                 body.face(home.rotation * way);
             });
             s.until(move |h, t| {
-                // Every frame, as all keys are let go when the window loses focus.
                 h.keys.press(KeyCode::KeyW);
                 let at = home.rotation.inverse() * (h.at() - home.translation);
                 let inside = at.z < front - 0.8;
@@ -1030,10 +1066,7 @@ fn fight(s: &mut Script) {
         if t > 2.0 && !pictured {
             pictured = true;
             let path = h.test.dir.join("2-fight.png");
-            h.commands
-                .spawn(Screenshot::primary_window())
-                .observe(save_to_disk(path))
-                .observe(not_black);
+            h.commands.spawn(h.test.screenshot()).observe(save_to_disk(path)).observe(not_black);
         }
         let done = foe.is_none() || t > 25.0;
         if done {

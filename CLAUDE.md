@@ -20,7 +20,9 @@ it, point that out. Do not edit it unless asked.
   (arms, magic, the king, stealing), `sounds`, `doors`, and `views` (scenery and frame
   times; run it alone). The others can run three at a time.
   Look at the screenshots after visual changes. Keep it updated as the game grows.
-  Keep its windows in view: pictures can come out black otherwise.
+  It runs without a window, so that the user can keep using the computer. Leave
+  it that way. Only add `--show` at the end if the user asks to watch; then the
+  window takes the keyboard, and pictures are black while something covers it.
 - Art: `blender -b --factory-startup -P art/FILE.py -- NAME...`, where FILE is
   `buildings` (models), `surfaces` (textures) or `land` (`assets/land.bin`, no
   names). Blender is in `/Applications/Blender.app/Contents/MacOS/`.

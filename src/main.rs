@@ -48,37 +48,42 @@ pub enum Screen {
 pub struct Life;
 
 fn main() -> AppExit {
-    let mut app = App::new();
-    app.add_plugins((
-        DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window { title: "dwfyw".into(), ..default() }),
-            ..default()
-        }),
-        FrameTimeDiagnosticsPlugin::default(),
-        PhysicsPlugins::default(),
-    ))
-    .init_state::<Screen>()
-    .add_plugins((
-        buildings::plugin,
-        menu::plugin,
-        world::plugin,
-        npc::plugin,
-        people::plugin,
-        player::plugin,
-        interact::plugin,
-        magic::plugin,
-        sound::plugin,
-        dialogue::plugin,
-        events::plugin,
-        hud::plugin,
-    ));
-
     // `cargo run -- --playtest DIR SCENARIO` plays a script and saves screenshots.
+    // Nothing appears on the screen, unless `--show` follows.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let [flag, dir, scenario] = args.as_slice()
-        && flag == "--playtest"
-    {
-        app.add_plugins(playtest::plugin(dir.into(), scenario));
+    let playtest = match args.as_slice() {
+        [flag, dir, scenario] if flag == "--playtest" => Some((dir, scenario, false)),
+        [flag, dir, scenario, show] if flag == "--playtest" && show == "--show" => {
+            Some((dir, scenario, true))
+        }
+        _ => None,
+    };
+    let window = Window { title: "dwfyw".into(), ..default() };
+    let mut defaults =
+        DefaultPlugins.set(WindowPlugin { primary_window: Some(window), ..default() });
+    if let Some((.., false)) = playtest {
+        defaults = defaults.disable::<bevy::winit::WinitPlugin>();
+    }
+    let mut app = App::new();
+    app.add_plugins((defaults, FrameTimeDiagnosticsPlugin::default(), PhysicsPlugins::default()))
+        .init_state::<Screen>()
+        .add_plugins((
+            buildings::plugin,
+            menu::plugin,
+            world::plugin,
+            npc::plugin,
+            people::plugin,
+            player::plugin,
+            interact::plugin,
+            magic::plugin,
+            sound::plugin,
+            dialogue::plugin,
+            events::plugin,
+            hud::plugin,
+        ));
+
+    if let Some((dir, scenario, show)) = playtest {
+        app.add_plugins(playtest::plugin(dir.into(), scenario, show));
     }
 
     app.run()
