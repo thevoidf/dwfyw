@@ -3,13 +3,17 @@
 
 use crate::{
     Screen,
+    brew::Brew,
+    craft::{Trade, Trades},
     interact::{Health, InteractSystems, Target},
-    items::{Inventory, Item, ItemModels},
-    magic::Spell,
-    npc::{CAMP_GANG, Mind, Npc, Role, Side},
+    items::{Crop, Inventory, Item, ItemModels},
+    magic::{Magic, Spell},
+    npc::{CAMP_GANG, CITY, Mind, Npc, Role, Side},
     people::Character,
     player::{Controls, Notices, Panel, Player},
-    story::{Fate, Stage, Story, Task},
+    story::{Cult, Fate, Stage, Story, Task},
+    terrain::Rng,
+    unique::Grade,
     world,
 };
 use bevy::prelude::*;
@@ -65,6 +69,13 @@ pub enum Choice {
     // Help for someone who has nothing
     AskArms,
     AskBooks,
+    AskHeal,
+    /// Learning a trade.
+    Learn(Trade),
+    // The faiths in the woods
+    Creed,
+    AskBook,
+    Offering,
     // The king
     AskGuards,
     AskHonour,
@@ -89,6 +100,8 @@ pub enum Effect {
     Place(Item, Vec3),
     /// Two of the king's guards go along with the player.
     Escort,
+    Teach(Trade),
+    Learn(Spell),
 }
 
 /// Everything a conversation can read and change.
@@ -110,7 +123,12 @@ pub enum Next {
     End(String),
 }
 
-const RUMOURS: [&str; 14] = [
+const RUMOURS: [&str; 25] = [
+    "There's a graveyard in the woods that nobody dug. The ones in it don't stay in it.",
+    "Fire for the living, holy words for the dead. Poison does nothing to a corpse. I asked a corpse.",
+    "Some people out there pray around stones. Bring them what they want and they'll lend you a book.",
+    "Found a chest under a fern once. Went back with a cart. Different woods, I swear.",
+    "Break some ground with a hoe, sow it, sleep a night. Nobody ever robbed a turnip field.",
     "They say the old chapel is never empty for long. This time it's people. Usually.",
     "A pedlar was here with a two-headed calf. Both heads hated him.",
     "Don't pick mushrooms where the trees have died. Or do, and tell me what you see.",
@@ -124,25 +142,69 @@ const RUMOURS: [&str; 14] = [
     "Someone lying hurt by the road might be hurt. Might be waiting.",
     "Bring the smith's forge some ore and wood, and you can beat out your own blade.",
     "Travellers get lonely. Feed one and you might be stuck with a friend.",
+    "There's a boat at the end of the jetty. Take it, if you like. Whoever owned it took it to the island once.",
+    "On a clear day you can see the island in the west. On a clear night you can see fires on it.",
+    "Pirates bury their gold on that island. They bury their captains too, but those get up again.",
+    "Stand still, and a deer will walk right up to you. Breathe, and it's in the next county.",
+    "If you hear wolves, that's fine. It's when you stop hearing them.",
+    "Some duke's lion got out on the way to the city. The duke says it was a gift. He won't say to whom.",
     "Last winter a tree fell on the tax collector. Nobody has asked which of us cut it.",
 ];
 
-const SMITH_WARES: [Item; 5] =
-    [Item::Axe, Item::Dagger, Item::IronPickaxe, Item::IronSword, Item::IronIngot];
-const SMITH_ARMOR: [Item; 3] = [Item::Gambeson, Item::IronHelm, Item::MailHauberk];
-const CITY_WARES: [Item; 8] = [
-    Item::IronSword,
-    Item::Gambeson,
-    Item::IronHelm,
-    Item::MailHauberk,
-    Item::Bandage,
-    Item::Book(Spell::Fire),
-    Item::Book(Spell::Mend),
-    Item::Book(Spell::Gust),
-];
-const INN_WARES: [Item; 4] = [Item::Bread, Item::Apple, Item::Stew, Item::Bandage];
-const PEDDLER_WARES: [Item; 5] =
-    [Item::Bandage, Item::Dagger, Item::Greataxe, Item::Stew, Item::StonePickaxe];
+/// What someone has for sale, different for everyone who sells.
+pub fn stock(role: Role, group: u32, rng: &mut Rng) -> Vec<Item> {
+    let books = |rng: &mut Rng, count: usize, luck: f32| -> Vec<Item> {
+        let grades = (0..count).map(|_| Grade::roll(rng, luck)).collect::<Vec<_>>();
+        grades.into_iter().map(|grade| Item::Book(Spell::roll(rng, None, grade))).collect()
+    };
+    let common: &[Item] = match role {
+        Role::Smith => &[
+            Item::Dagger,
+            Item::IronSword,
+            Item::Longsword,
+            Item::MorningStar,
+            Item::Spear,
+            Item::Gambeson,
+            Item::IronHelm,
+            Item::MailHauberk,
+        ],
+        Role::Builder => {
+            &[Item::Axe, Item::IronPickaxe, Item::Hoe, Item::Wood, Item::Stone, Item::IronIngot]
+        }
+        Role::Miller => &[
+            Item::Seeds(Crop::Wheat),
+            Item::Seeds(Crop::Turnip),
+            Item::Seeds(Crop::Cabbage),
+            Item::Hoe,
+            Item::Bread,
+        ],
+        Role::Innkeeper => {
+            &[Item::Bread, Item::Apple, Item::Stew, Item::Bandage, Item::Potion(Brew::Healing)]
+        }
+        Role::Peddler => {
+            &[Item::Potion(Brew::Healing), Item::Bandage, Item::Stew, Item::Arrow, Item::Quarrel]
+        }
+        Role::Merchant => &[Item::Bow, Item::Crossbow, Item::Arrow, Item::Quarrel, Item::Bandage],
+        Role::Magician => {
+            let mut wares = books(rng, 4, 0.6);
+            // The innkeeper has the other one. Nobody can offer more than nine things.
+            wares.extend(Brew::ALL[1..].iter().map(|&brew| Item::Potion(brew)));
+            return wares;
+        }
+        _ => return vec![],
+    };
+    let mut wares = common.to_vec();
+    match role {
+        Role::Merchant => {
+            let luck = if group == CITY { 0.7 } else { 0.3 };
+            wares.extend((0..2).map(|_| Item::found(rng, luck)));
+            wares.extend(books(rng, 1, luck));
+        }
+        Role::Peddler => wares.extend((0..3).map(|_| Item::found(rng, 0.5))),
+        _ => {}
+    }
+    wares
+}
 
 fn option(text: impl Into<String>, choice: Choice) -> (String, Choice) {
     (text.into(), choice)
@@ -164,14 +226,22 @@ impl Scene<'_> {
     }
 
     fn wares(&self) -> Vec<Item> {
-        let wares: &[Item] = match self.npc.role {
-            Role::Smith => return [&SMITH_WARES[..], &SMITH_ARMOR[..]].concat(),
-            Role::Merchant => &CITY_WARES,
-            Role::Innkeeper => &INN_WARES,
-            Role::Peddler => &PEDDLER_WARES,
-            _ => &[],
+        self.npc.stock.clone()
+    }
+
+    fn cult(&self) -> Option<usize> {
+        self.story.cults.iter().position(|cult| cult.group == self.npc.group)
+    }
+
+    /// The trade they could teach.
+    fn trade(&self) -> Option<Trade> {
+        let trade = match self.npc.role {
+            Role::Smith => Trade::Smithing,
+            Role::Miller => Trade::Farming,
+            Role::Builder => Trade::Woodcutting,
+            _ => return None,
         };
-        wares.to_vec()
+        (!self.story.taught.contains(&trade)).then_some(trade)
     }
 
     /// The first thing they say.
@@ -206,6 +276,35 @@ impl Scene<'_> {
             Role::Priest => "God keep you. Wipe your feet. The books on the altar bite, but only the proud.".into(),
             Role::Miller => "Speak up! Thirty years beside the stones. I hear with my knees now.".into(),
             Role::Merchant => "Cloth from Flanders, steel from Cologne, books from God knows where. Look, friend, look.".into(),
+            Role::Builder => self.story.pick(&[
+                "Mind your head. That beam isn't up yet. It's thinking about it.",
+                "Wood, stone, patience. I sell two of those.",
+                "Everything here leans. I call it style.",
+            ]).into(),
+            Role::Magician => self.story.pick(&[
+                "Don't touch the small book. It has only just fallen asleep.",
+                "Ah. The stars said a visitor. They also said taller.",
+                "I was a scholar in Toledo, until I read the wrong shelf. Look around.",
+            ]).into(),
+            Role::Noble => self.story.pick(&[
+                "You may approach. Not that close. There.",
+                "Are you the one who fixes things? You look as if things have been fixed on you.",
+                "My family has owned this street for two hundred years. I have never once enjoyed it.",
+            ]).into(),
+            Role::Prophet => match self.cult() {
+                Some(i) if self.story.cults[i].joined => format!("Welcome back, {me}. The stones asked after you."),
+                Some(i) => format!("Be still, and be welcome. We are {}.", self.story.cults[i].name),
+                None => "Be still, and be welcome.".into(),
+            },
+            Role::Cultist => self.story.pick(&[
+                "Speak to the one by the altar. I'm counting my breaths.",
+                "You hear it too, don't you? No? Give it time.",
+                "Please don't step over the ash.",
+            ]).into(),
+            // Nobody gets as far as this with them.
+            Role::Zombie | Role::Skeleton | Role::Pirate | Role::Captain | Role::Beast(_) => {
+                "Hhhhh.".into()
+            }
             Role::Townsfolk => self.story.pick(&[
                 "Mind the gutter. And the windows. Mostly the windows.",
                 "You came through the forest? Alone? And you still have your boots?",
@@ -342,8 +441,21 @@ impl Scene<'_> {
             Role::Smith if !story.armed => {
                 o.push(option("I've nothing. Not even a knife.", AskArms));
             }
-            Role::Priest if !story.lettered => {
-                o.push(option("What do the books say?", AskBooks));
+            Role::Priest => {
+                if !story.healer {
+                    o.push(option("Teach me to heal.", AskHeal));
+                }
+                if !story.lettered {
+                    o.push(option("What do the books say?", AskBooks));
+                }
+            }
+            Role::Prophet => {
+                if let Some(cult) = self.cult().map(|i| &story.cults[i]) {
+                    o.push(option("What do you believe?", Creed));
+                    if !cult.joined {
+                        o.push(option("What is in that book?", AskBook));
+                    }
+                }
             }
             Role::King => {
                 if story.met_elder && !story.backed && story.fate == Fate::AtLarge {
@@ -365,6 +477,10 @@ impl Scene<'_> {
                 Stage::Active => o.push(option("What did you need, again?", Work)),
                 _ => {}
             }
+        }
+        if let Some(trade) = self.trade() {
+            let work = format!("{trade:?}").to_lowercase();
+            o.push(option(format!("Teach me {work}."), Learn(trade)));
         }
         if !self.wares().is_empty() {
             o.push(option("Show me what you're selling.", Wares));
@@ -406,7 +522,14 @@ impl Scene<'_> {
             .wares()
             .into_iter()
             .map(|item| {
-                option(format!("{} - {} coins", item.name(), item.price()), Choice::Buy(item))
+                let lot = item.lot();
+                let name = if lot > 1 { item.many(lot) } else { item.name() };
+                let about = match item {
+                    Item::Unique(_) | Item::Book(_) => format!(" [{}]", item.about()),
+                    _ => String::new(),
+                };
+                let price = item.price() * lot;
+                option(format!("{name}{about} - {price} coins"), Choice::Buy(item))
             })
             .collect();
         o.push(option("That's all.", Choice::Back));
@@ -414,10 +537,15 @@ impl Scene<'_> {
     }
 
     fn sellable(&self) -> Options {
-        let mut o: Options = self
+        let mut things: Vec<(Item, u32)> = self
             .bag
             .iter()
             .filter(|&(item, _)| item.price() > 0 && !self.bag.using(item))
+            .collect();
+        // The best first. The rest move up as those are sold.
+        things.sort_by_key(|&(item, _)| std::cmp::Reverse(item.price()));
+        let mut o: Options = things
+            .into_iter()
             .take(8)
             .map(|(item, count)| {
                 let price = (item.price() / 2).max(1);
@@ -430,7 +558,7 @@ impl Scene<'_> {
 
     fn pay_reward(&mut self, item: Item, count: u32) {
         self.bag.add(item, count);
-        self.notices.push(format!("+{count} {}", item.name()));
+        self.notices.push(format!("+{}", item.many(count)));
     }
 
     fn befriend(&mut self) {
@@ -464,7 +592,19 @@ impl Scene<'_> {
             }
             Back => Menu("Anything else?".into()),
             Life => {
+                let origin = self.cult().map(|i| self.story.cults[i].origin.clone());
                 let line = match self.npc.role {
+                    Role::Prophet if origin.is_some() => origin.unwrap(),
+                    Role::Noble => self.story.pick(&[
+                        "I was born in the room above that gate. I expect to die in it. In between, I sign things.",
+                        "My brother got the castle, my sister got the abbey, and I got the debts. They are very old debts. We're proud of them.",
+                        "I went on crusade. I came back. People ask about the first part.",
+                    ]).into(),
+                    Role::Magician => self.story.pick(&[
+                        "I learned to read at six and to regret it at seven. The books have kept me company since. Not good company.",
+                        "Paris threw me out, then Bologna, then a well in Swabia. The well had the best library.",
+                        "I made a candle once that burned backwards. I'm two years younger than I should be.",
+                    ]).into(),
                     Role::Elder => format!("I've buried two husbands and one well. {village} is what's left, and I'm stubborn about it."),
                     Role::King => "I was nine when they put the crown on me. It fell over my eyes. I have been pushing it back up ever since.".into(),
                     Role::Priest => "I copied books for twenty years. One day I read what I was copying. So they sent me here.".into(),
@@ -482,11 +622,11 @@ impl Scene<'_> {
                 let quest = &self.story.quests[self.npc.quest.unwrap()];
                 let (item, count) = quest.reward;
                 let what = match quest.task {
-                    Task::Fetch(item, count) => format!("Bring me {count} {}.", item.name()),
+                    Task::Fetch(item, count) => format!("Bring me {}.", item.many(count)),
                     Task::Slay(count, _) => format!("Kill {count} of the bandits."),
                     Task::Find(..) => "Find it for me.".into(),
                 };
-                let line = format!("{} {what} I can give you {count} {}.", quest.plea, item.name());
+                let line = format!("{} {what} I can give you {}.", quest.plea, item.many(count));
                 if quest.stage == Stage::Active {
                     return Menu(line);
                 }
@@ -503,7 +643,7 @@ impl Scene<'_> {
                 }
                 let note = format!("{} asked for my help.", quest.giver);
                 self.story.note(note);
-                self.notices.push("New quest. Tab shows your journal".into());
+                self.notices.push("New quest. J shows your journal".into());
                 Menu("You will? Hm. I'd got used to people saying no.".into())
             }
             HandIn => {
@@ -528,8 +668,11 @@ impl Scene<'_> {
             }
             Wares => Offer("Look all you like. Touch, and you've bought it.".into(), self.shop()),
             Buy(item) => {
-                if self.bag.take(Item::Coin, item.price()) {
-                    self.pay_reward(item, 1);
+                if self.bag.take(Item::Coin, item.price() * item.lot()) {
+                    self.pay_reward(item, item.lot());
+                    if matches!(item, Item::Unique(_) | Item::Book(_)) {
+                        self.npc.stock.retain(|&other| other != item);
+                    }
                     Offer("Pleasure.".into(), self.shop())
                 } else {
                     Offer("With what coin?".into(), self.shop())
@@ -762,7 +905,84 @@ impl Scene<'_> {
                 self.story
                     .note("The priest lets me read the books in the church. They teach magic.");
                 self.notices.push("You may take the books in the church".into());
-                Menu("Fire, flesh and wind. A monk wrote them, and then the bishop burned the monk, which I call ungrateful. Take them. Read slowly. The words do the rest, whoever you are.".into())
+                Menu("Fire, poison, light, and how to close a wound. A monk wrote them, and then the bishop burned the monk, which I call ungrateful. Take them. Read slowly. The words do the rest, whoever you are.".into())
+            }
+            AskHeal => {
+                self.story.healer = true;
+                self.npc.opinion += 10;
+                self.effects.push(Effect::Learn(self.story.heal));
+                self.story
+                    .note("The priest taught me to close wounds. It took less time than a sermon.");
+                Menu("Give me your hand. Now think of someone who sat up with you when you were ill. There. That's all it is. The Latin is for the bishop.".into())
+            }
+            Learn(trade) => {
+                self.story.taught.push(trade);
+                self.npc.opinion += 10;
+                self.effects.push(Effect::Teach(trade));
+                let (line, gifts): (&str, &[(Item, u32)]) = match trade {
+                    Trade::Smithing => (
+                        "Then watch. Ore and wood in the forge, ingots on the anvil, and hit where it's yellow, not where it's red. Take two ingots. Ruin those first.",
+                        &[(Item::IronIngot, 2)],
+                    ),
+                    Trade::Farming => (
+                        "WHAT? Oh, farming! Break the turf with a hoe, one seed to a bed, and wait. That's the whole secret. The waiting. Take these.",
+                        &[
+                            (Item::Hoe, 1),
+                            (Item::Seeds(Crop::Wheat), 4),
+                            (Item::Seeds(Crop::Turnip), 4),
+                        ],
+                    ),
+                    _ => (
+                        "Low cuts, and stand where the tree isn't going. I've known three men who stood where it was going. Here's an axe.",
+                        &[(Item::Axe, 1)],
+                    ),
+                };
+                for &(item, count) in gifts {
+                    self.pay_reward(item, count);
+                }
+                self.story.note(format!(
+                    "{} taught me about {}.",
+                    self.npc.name,
+                    format!("{trade:?}").to_lowercase()
+                ));
+                Menu(line.into())
+            }
+            Creed => {
+                let line = self.cult().map(|i| self.story.cults[i].creed.clone());
+                self.npc.opinion += 5;
+                Menu(line.unwrap_or_default())
+            }
+            AskBook => {
+                let Some(i) = self.cult() else { return Menu(String::new()) };
+                let Cult { book, offering: (item, count), .. } = self.story.cults[i].clone();
+                let what = item.many(count);
+                let line = format!(
+                    "\"{}\". It isn't for selling, and it isn't for stealing. Lay {what} before the fire, and you may take it, and read it, as one of us.",
+                    book.name()
+                );
+                let mut options = vec![];
+                if self.bag.count(item) >= count {
+                    options.push(option(format!("Lay down {what}"), Offering));
+                }
+                options.push(option("I'll think about it.", Back));
+                Offer(line, options)
+            }
+            Offering => {
+                let Some(i) = self.cult() else { return Menu(String::new()) };
+                let (item, count) = self.story.cults[i].offering;
+                if !self.bag.take(item, count) {
+                    return Menu("Empty hands. The fire doesn't mind, but I do.".into());
+                }
+                self.story.cults[i].joined = true;
+                self.npc.opinion += 50;
+                let name = self.story.cults[i].name.clone();
+                self.story
+                    .note(format!("I made an offering, and now {name} call me one of theirs."));
+                self.notices.push("You may take the book on the altar".into());
+                Menu(
+                    "It is taken. So are you. The book is on the altar. If it hums, hum back."
+                        .into(),
+                )
             }
             AskGuards => {
                 self.story.backed = true;
@@ -803,7 +1023,8 @@ impl Scene<'_> {
             return Next::End("You're a good person. I'm sorry. I really am. NOW, LADS!".into());
         }
         let (item, count) =
-            [(Item::Coin, 25), (Item::IronIngot, 2), (Item::Dagger, 1)][self.story.rng.index(3)];
+            [(Item::Coin, 25), (Item::IronIngot, 2), (Item::found(&mut self.story.rng, 0.4), 1)]
+                [self.story.rng.index(3)];
         self.story.note(format!("I helped {name}, hurt by the roadside."));
         self.pay_reward(item, count);
         let warn = if bait {
@@ -848,6 +1069,10 @@ fn start(
     if character.dead {
         return;
     }
+    if let Some(answer) = npc.role.speechless() {
+        notices.push(answer);
+        return;
+    }
     if npc.foe.is_some() || matches!(npc.mind, Mind::Flee(_)) {
         notices.push(format!("{} is in no mood to talk", npc.name));
         return;
@@ -873,6 +1098,8 @@ struct Outcome<'w, 's> {
     models: Res<'w, ItemModels>,
     notices: ResMut<'w, Notices>,
     ambush: ResMut<'w, crate::events::Director>,
+    trades: ResMut<'w, Trades>,
+    magic: ResMut<'w, Magic>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -993,12 +1220,22 @@ fn choose(
                 }
                 out.notices.push("Two of the king's guards join you");
             }
+            Effect::Teach(trade) => {
+                let news = out.trades.teach(trade);
+                news.into_iter().for_each(|text| out.notices.push(text));
+            }
+            Effect::Learn(spell) => {
+                if out.magic.learn(spell) {
+                    out.notices.push(format!("You learn {}. Right click casts it", spell.name()));
+                }
+            }
             Effect::Ambush => out.ambush.spring_trap = true,
             Effect::Place(item, at) => {
                 world::spawn_item(
                     &mut out.commands,
                     &out.models,
                     item,
+                    1,
                     Transform::from_translation(at),
                 );
             }
@@ -1111,11 +1348,17 @@ mod tests {
             (Role::Fugitive { thief: true }, Side::Neutral),
             (Role::Peddler, Side::Neutral),
             (Role::Duelist(10), Side::Neutral),
+            (Role::Builder, Side::Village),
+            (Role::Magician, Side::Neutral),
+            (Role::Noble, Side::Village),
+            (Role::Prophet, Side::Cult),
+            (Role::Cultist, Side::Cult),
         ];
         for (role, side) in roles {
             for seed in 0..20 {
                 let mut w = World::new(seed, role, side);
                 w.npc.quest = Some(w.story.add_quest("Someone", Vec3::ZERO));
+                w.story.add_cult(w.npc.group);
                 for item in [Item::Coin, Item::Bread, Item::Bandage, Item::Wood] {
                     w.bag.add(item, 100);
                 }
@@ -1164,6 +1407,32 @@ mod tests {
     }
 
     #[test]
+    fn a_faith_shares_its_book_for_an_offering() {
+        let mut w = World::new(6, Role::Prophet, Side::Cult);
+        w.npc.group = 77;
+        w.story.add_cult(77);
+        let theirs = crate::world::Owned::Place(77);
+        let (item, count) = w.story.cults[0].offering;
+        w.say(Choice::Offering);
+        assert!(!w.story.may_take(theirs));
+        w.bag.add(item, count);
+        assert!(w.can_say(Choice::AskBook));
+        w.say(Choice::Offering);
+        assert!(w.story.may_take(theirs) && w.bag.count(item) == 0);
+        assert!(!w.story.may_take(crate::world::Owned::Place(78)));
+    }
+
+    #[test]
+    fn trades_are_taught_once_and_wares_differ() {
+        let mut w = World::new(6, Role::Miller, Side::Village);
+        assert!(w.can_say(Choice::Learn(Trade::Farming)));
+        assert_eq!(w.say(Choice::Learn(Trade::Farming)).0, [Effect::Teach(Trade::Farming)]);
+        assert!(!w.can_say(Choice::Learn(Trade::Farming)) && w.bag.count(Item::Hoe) == 1);
+        let sold = |seed| stock(Role::Merchant, CITY, &mut Rng::new(seed));
+        assert_ne!(sold(1), sold(2));
+    }
+
+    #[test]
     fn someone_with_nothing_is_helped_to_arms_and_books() {
         let mut w = World::new(4, Role::Smith, Side::Village);
         assert!(!w.story.may_take(crate::world::Owned::Smith));
@@ -1171,6 +1440,9 @@ mod tests {
         w.say(Choice::AskArms);
         assert!(w.story.may_take(crate::world::Owned::Smith));
         w.npc = test_npc(Role::Priest, Side::Village);
+        let taught = w.say(Choice::AskHeal).0;
+        assert_eq!(taught, [Effect::Learn(w.story.heal)]);
+        assert!(!w.can_say(Choice::AskHeal));
         w.say(Choice::AskBooks);
         assert!(w.story.may_take(crate::world::Owned::Church));
     }

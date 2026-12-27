@@ -5,7 +5,7 @@
 //! what people bump into, and `spot_` markers are places with a use, such as
 //! where a fire burns.
 
-use crate::{Screen, textures::Materials};
+use crate::{Layer, Screen, comfort::Use, items::Station, textures::Materials, world::Workplace};
 use avian3d::{math::*, prelude::*};
 use bevy::{
     camera::visibility::VisibilityRange,
@@ -14,7 +14,7 @@ use bevy::{
 };
 use std::collections::HashMap;
 
-const NAMES: [&str; 33] = [
+const NAMES: [&str; 37] = [
     "abandoned",
     "barrel",
     "boat",
@@ -28,14 +28,17 @@ const NAMES: [&str; 33] = [
     "crate",
     "fire_pit",
     "gatehouse",
+    "grave",
     "hay",
     "hurdle",
     "inn",
     "jetty",
     "keep",
     "log_seat",
+    "menhir",
     "mill",
     "ruin",
+    "sailboat",
     "sails",
     "shrine",
     "signpost",
@@ -48,6 +51,7 @@ const NAMES: [&str; 33] = [
     "town2",
     "town3",
     "well",
+    "wreck",
 ];
 
 pub fn plugin(app: &mut App) {
@@ -136,10 +140,32 @@ impl Buildings {
                 .entity(root)
                 .insert((RigidBody::Static, Collider::compound(solids.collect::<Vec<_>>())));
         }
+        for (spot, at) in &model.spots {
+            let Some(kind) = Use::of(spot) else { continue };
+            // Above the thing itself, which would be in the way otherwise.
+            let shape = match kind {
+                Use::Seat => Collider::cylinder(0.24, 0.16),
+                Use::Bed => Collider::cuboid(1.0, 0.24, 2.0),
+                Use::Anvil => Collider::cuboid(0.7, 0.2, 0.4),
+            };
+            let mut place = commands.spawn((
+                Name::new(format!("{kind:?}")),
+                kind,
+                *at,
+                shape,
+                CollisionLayers::new(Layer::Item, LayerMask::NONE),
+                ChildOf(root),
+            ));
+            if kind == Use::Anvil {
+                place.insert(Workplace(Station::Anvil));
+            }
+        }
         // Small things can't be made out from far away.
         let far = match name {
             "barrel" | "crate" | "chest" | "log_seat" | "fire_pit" => Some(70.0),
-            "hurdle" | "well" | "cart" | "stall" | "signpost" | "boat" | "shrine" => Some(130.0),
+            "hurdle" | "grave" | "well" | "cart" | "stall" | "signpost" | "boat" | "shrine" => {
+                Some(130.0)
+            }
             _ => None,
         };
         for (mesh, material) in &model.parts {

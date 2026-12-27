@@ -2,7 +2,10 @@
 //! by `art/surfaces.py`. The others are computed here: mostly grey, to be
 //! multiplied by the vertex colour, so that one texture serves many colours.
 
-use crate::terrain::{self, COVERS, LAND, Rng, smoothstep};
+use crate::{
+    magic::School,
+    terrain::{self, COVERS, LAND, Rng, smoothstep},
+};
 use bevy::{
     asset::RenderAssetUsages,
     image::{
@@ -33,15 +36,29 @@ pub struct Materials {
     pub thatch: Handle<StandardMaterial>,
     pub tiles: Handle<StandardMaterial>,
     pub cloth: Handle<StandardMaterial>,
+    /// Bodies and everything worn on them.
+    pub people: Handle<StandardMaterial>,
+    pub beasts: Handle<StandardMaterial>,
     pub metal: Handle<StandardMaterial>,
     pub plain: Handle<StandardMaterial>,
     pub leaves: Handle<StandardMaterial>,
     pub needles: Handle<StandardMaterial>,
     pub grass: Handle<StandardMaterial>,
     pub fire: Handle<StandardMaterial>,
+    /// Poison and holy light, which glow as fire does.
+    spells: [Handle<StandardMaterial>; 2],
+    pub soil: Handle<StandardMaterial>,
 }
 
 impl Materials {
+    pub fn magic(&self, school: School) -> &Handle<StandardMaterial> {
+        match school {
+            School::Fire => &self.fire,
+            School::Poison => &self.spells[0],
+            School::Holy | School::Heal => &self.spells[1],
+        }
+    }
+
     /// The material for a part of a building, by its name in `art/kit.py`.
     pub fn named(&self, name: &str) -> &Handle<StandardMaterial> {
         match name {
@@ -121,7 +138,7 @@ const REPEAT: ImageSamplerDescriptor = ImageSamplerDescriptor {
 fn picture(name: &str) -> (u32, Vec<u8>) {
     let path = terrain::asset(&format!("textures/{name}.png"));
     let file = std::fs::read(&path).unwrap_or_else(|e| {
-        panic!("can't read {}: {e}. Make it with art/surfaces.py", path.display())
+        panic!("can't read {}: {e}. Make it with a script in art/", path.display())
     });
     let image = Image::from_buffer(
         &file,
@@ -367,8 +384,8 @@ pub fn create(
         })),
     };
     let depth = images.add(chart(COVERS, TextureFormat::R8Unorm, |i| {
-        let x = (i % COVERS[0]) as f32 / 2.0 - terrain::WIDE as f32 / 2.0;
-        let z = (i / COVERS[0]) as f32 / 2.0 - terrain::TALL as f32 / 2.0;
+        let x = (i % COVERS[0]) as f32 / 2.0 + terrain::CORNER.x;
+        let z = (i / COVERS[0]) as f32 / 2.0 + terrain::CORNER.y;
         [(-terrain::height(x, z) / 8.0 * 255.0).clamp(0.0, 255.0) as u8]
     }));
     let (colors, normals) = load(&WALLS);
@@ -384,6 +401,26 @@ pub fn create(
     let [oak, stone, rubble, ashlar, plaster, thatch, tiles] =
         std::array::from_fn(|_| walls.next().unwrap());
     drop(walls);
+    let bodies = std::thread::scope(|scope| {
+        let jobs = ["people", "beasts"].map(|who| {
+            ["color", "normal", "rough"]
+                .map(|kind| scope.spawn(move || picture(&format!("{who}_{kind}"))))
+        });
+        jobs.map(|job| job.map(|job| job.join().unwrap()))
+    });
+    let [people, beasts] = bodies.map(|pictures| {
+        let [color, normal, rough] = pictures.map(Some);
+        let mut only = |picture: Option<_>, srgb| picture.map(|p| images.add(layered(&[p], srgb)));
+        materials.add(StandardMaterial {
+            base_color_texture: only(color, true),
+            normal_map_texture: only(normal, false),
+            metallic_roughness_texture: only(rough, false),
+            metallic: 1.0,
+            perceptual_roughness: 1.0,
+            reflectance: 0.4,
+            ..default()
+        })
+    });
     let bark = surface(images, 5.0, |u, v| {
         // Deep vertical furrows, broken up by cracks.
         let warp = tiling_fbm(u, v, (4, 4), 3, 30) * 0.10;
@@ -417,6 +454,8 @@ pub fn create(
     };
 
     Materials {
+        people,
+        beasts,
         ground: grounds.add(GroundMaterial {
             base: StandardMaterial { perceptual_roughness: 0.95, reflectance: 0.2, ..default() },
             extension: ground,
@@ -447,6 +486,18 @@ pub fn create(
         fire: materials.add(StandardMaterial {
             base_color: Color::BLACK,
             emissive: LinearRgba::rgb(2600.0, 620.0, 70.0),
+            ..default()
+        }),
+        spells: [(160.0, 900.0, 60.0), (2100.0, 1700.0, 900.0)].map(|(r, g, b)| {
+            materials.add(StandardMaterial {
+                base_color: Color::BLACK,
+                emissive: LinearRgba::rgb(r, g, b),
+                ..default()
+            })
+        }),
+        soil: materials.add(StandardMaterial {
+            perceptual_roughness: 1.0,
+            reflectance: 0.1,
             ..default()
         }),
     }

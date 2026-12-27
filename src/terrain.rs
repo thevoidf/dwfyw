@@ -4,12 +4,22 @@
 use bevy::prelude::*;
 use std::{path::PathBuf, sync::LazyLock};
 
-/// Size of the map in metres. The middle is at the origin, +X is east.
-pub const WIDE: usize = 512;
+/// Size of the map in metres. The middle of the mainland is at the origin, and
+/// +X is east.
+pub const WIDE: usize = 768;
 pub const TALL: usize = 256;
-/// How far people may walk. Hills hide the edge beyond it, or the sea does.
-const WALK_LOW: Vec2 = Vec2::new(-211.0, -112.0);
-const WALK_HIGH: Vec2 = Vec2::new(241.0, 112.0);
+/// The north-western corner of the map.
+pub const CORNER: Vec2 = Vec2::new(-512.0, -128.0);
+/// Everything west of this belongs to the island.
+const SOUND: f32 = -290.0;
+/// How far people may walk on the mainland, and on the island. Hills hide the
+/// edge beyond it, or the sea does.
+const WALK: [(Vec2, Vec2); 2] = [
+    (Vec2::new(-235.0, -112.0), Vec2::new(241.0, 112.0)),
+    (Vec2::new(-490.0, -90.0), Vec2::new(-310.0, 90.0)),
+];
+/// Nobody goes into water that is deeper than this.
+const WADE: f32 = -0.9;
 /// Where a new life begins: on the road, just inside the woods.
 pub const START: Vec2 = Vec2::new(-128.0, -1.0);
 
@@ -30,6 +40,8 @@ pub const CITY: Site = site(192.0, 0.0, 50.0);
 pub const RUIN: Site = site(-62.0, -70.0, 9.0);
 /// The bandits' camp.
 pub const CAMP: Site = site(-78.0, 72.0, 13.0);
+/// The middle of the island in the west, and about how far it is to the shore.
+pub const ISLE: Site = site(-400.0, 0.0, 62.0);
 /// Inns, mills and forsaken houses along the road.
 pub const INNS: [Site; 2] = [site(-66.0, 15.0, 9.0), site(62.0, -15.0, 9.0)];
 pub const MILLS: [Site; 2] = [site(-2.0, -24.0, 6.0), site(32.0, 26.0, 6.0)];
@@ -70,11 +82,40 @@ pub fn built(x: f32, z: f32) -> f32 {
 
 /// Whether people can get to a point, staying `margin` away from the edge.
 pub fn inside(p: Vec2, margin: f32) -> bool {
-    p == p.clamp(WALK_LOW + margin, WALK_HIGH - margin)
+    let (low, high) = WALK[on_island(p) as usize];
+    p == p.clamp(low + margin, high - margin)
 }
 
-pub fn keep_inside(p: Vec2) -> Vec2 {
-    p.clamp(WALK_LOW, WALK_HIGH)
+pub fn on_island(p: Vec2) -> bool {
+    p.x < SOUND
+}
+
+/// A point far from any edge, on the same land.
+pub fn heartland(p: Vec2) -> Vec2 {
+    if on_island(p) { ISLE.center } else { Vec2::ZERO }
+}
+
+/// Where somebody ends up who goes from one point to another. They don't leave
+/// the map or walk into deep water, unless they stand on something.
+pub fn keep_inside(from: Vec2, to: Vec2, on_foot: bool) -> Vec2 {
+    let (low, high) = WALK[on_island(from) as usize];
+    let to = to.clamp(low, high);
+    let deeper = |p: Vec2| {
+        let now = height(p.x, p.y);
+        now < WADE && now < height(from.x, from.y)
+    };
+    if !on_foot || !deeper(to) {
+        return to;
+    }
+    // Along the shore they may go on.
+    let ways = [Vec2::new(to.x, from.y), Vec2::new(from.x, to.y)];
+    ways.into_iter().find(|&p| !deeper(p)).unwrap_or(from)
+}
+
+/// Where the land ends, going from a point in some direction.
+pub fn shore(from: Vec2, way: Vec2) -> Vec2 {
+    let steps = (0..800).map(|i| from + way.normalize() * i as f32 * 0.25);
+    steps.into_iter().find(|p| height(p.x, p.y) < 0.25).unwrap_or(from)
 }
 
 /// Where a file from `assets` is.
@@ -134,12 +175,12 @@ fn between(x: f32, z: f32, [cols, rows]: [usize; 2], at: impl Fn(usize) -> f32) 
 }
 
 fn cover(x: f32, z: f32, kind: Cover) -> f32 {
-    let (x, z) = ((x + WIDE as f32 / 2.0) * 2.0, (z + TALL as f32 / 2.0) * 2.0);
+    let (x, z) = ((x - CORNER.x) * 2.0, (z - CORNER.y) * 2.0);
     between(x, z, COVERS, |i| LAND.covers[i][kind as usize] as f32 / 255.0)
 }
 
 pub fn height(x: f32, z: f32) -> f32 {
-    let (x, z) = (x + WIDE as f32 / 2.0, z + TALL as f32 / 2.0);
+    let (x, z) = (x - CORNER.x, z - CORNER.y);
     between(x, z, [WIDE + 1, TALL + 1], |i| LAND.heights[i])
 }
 
@@ -274,6 +315,7 @@ pub fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::TAU;
 
     fn points() -> impl Iterator<Item = (f32, f32)> {
         (-250..250)
@@ -324,6 +366,22 @@ mod tests {
         assert!(first > 4.0 * meadow && second > 4.0 * meadow, "{first} {meadow} {second}");
         assert!(CITY.ground().y > VILLAGE.ground().y + 8.0);
         assert!(height(-235.0, 0.0) < -1.0, "no sea");
+    }
+
+    #[test]
+    fn the_island_is_dry_and_nobody_walks_there() {
+        let shores = (0..24).map(|i| shore(ISLE.center, Vec2::from_angle(i as f32 * TAU / 24.0)));
+        for p in shores {
+            let far = p.distance(ISLE.center);
+            assert!((38.0..88.0).contains(&far), "the shore at {p} is {far} m out");
+        }
+        assert!(height(-280.0, 0.0) < -4.0, "no sea in between");
+        // Someone who keeps walking west from the village stops at the water.
+        let mut at = Vec2::new(-200.0, 10.0);
+        for _ in 0..4000 {
+            at = keep_inside(at, at - Vec2::X * 0.05, true);
+        }
+        assert!(height(at.x, at.y) > WADE - 0.1 && at.x > -220.0, "walked to {at}");
     }
 
     #[test]

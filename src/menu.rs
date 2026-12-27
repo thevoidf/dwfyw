@@ -1,22 +1,27 @@
-//! Making a character, which starts a new game.
+//! The main menu, pausing, and making a character, which starts a new game.
 
 use crate::{
     Life, Screen,
     people::{self, CLOTHS, HAIR_COLORS, Hair, Look, Outfit, SKINS},
-    player::{Controls, Identity, set_cursor},
+    player::{Controls, Identity, Panel, set_cursor},
     story::{Background, Story},
     terrain::{Rng, START, on_ground},
     textures::Materials,
     world::WorldReset,
 };
 use bevy::{
+    ecs::system::SystemParam,
     input::keyboard::{Key, KeyboardInput},
+    mesh::skinning::SkinnedMeshInverseBindposes,
+    picking::hover::Hovered,
     prelude::*,
     window::CursorOptions,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const ROWS: usize = 8;
+pub const ROWS: usize = 9;
+/// The first and last row with something to pick.
+pub const PICKS: std::ops::RangeInclusive<usize> = 1..=7;
 const NAME_ROW: usize = 0;
 const HAIRS: [(Hair, &str); 4] =
     [(Hair::Short, "Short"), (Hair::Long, "Long"), (Hair::Bald, "None"), (Hair::Hood, "Hood")];
@@ -38,25 +43,91 @@ pub fn plugin(app: &mut App) {
 #[derive(Resource)]
 pub struct Seed(pub Option<u64>);
 
-/// The choices on the character screen.
-#[derive(Resource)]
-pub struct Creation {
-    pub row: usize,
-    name: String,
-    /// Picks for background, skin, hair, hair colour, beard and clothes.
-    picks: [usize; 6],
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    /// Start, keybindings or quit.
+    Front,
+    Keys,
+    Character,
 }
 
-const COUNTS: [usize; 6] =
-    [Background::ALL.len(), SKINS.len(), HAIRS.len(), HAIR_COLORS.len(), 2, CLOTHS.len()];
+pub const FRONT: [&str; 3] = ["Start", "Keybindings", "Quit"];
+/// The same page while playing.
+pub const PAUSED: [&str; 3] = ["Resume", "Keybindings", "Quit"];
+
+pub const KEYS: [(&str, &str); 16] = [
+    ("Tab", "Belongings, magic and quest journal"),
+    ("W A S D", "Move, steer a boat, choose in windows"),
+    ("Shift", "Run"),
+    ("Space", "Jump"),
+    ("Left click", "Strike. Hold to draw a bow"),
+    ("Right click or Q", "Cast the active spell"),
+    ("R", "Next spell"),
+    ("E", "Talk, take, use, search"),
+    ("F", "Take all from a chest or a body"),
+    ("X", "Drop what is chosen"),
+    ("C", "Make things"),
+    ("J", "Quest journal"),
+    ("I", "All you carry"),
+    ("V", "First or third person"),
+    ("M", "Sound on or off"),
+    ("Esc", "Close a window, or pause"),
+];
+
+/// What the mouse is doing to a menu.
+#[derive(SystemParam)]
+pub struct Pointing<'w, 's> {
+    mouse: ResMut<'w, ButtonInput<MouseButton>>,
+    moves: MessageReader<'w, 's, CursorMoved>,
+    rows: Query<'w, 's, (&'static Hovered, &'static Choice)>,
+}
+
+impl Pointing<'_, '_> {
+    /// The row that is pointed at, and whether there was a click. While the
+    /// mouse rests, it doesn't get in the way of the keys.
+    fn read(&mut self) -> (Option<usize>, bool) {
+        let moved = self.moves.read().count() > 0;
+        let click = self.mouse.just_pressed(MouseButton::Left);
+        let under = self.rows.iter().find(|row| row.0.get()).map(|row| row.1.0);
+        (under.filter(|_| moved || click), click)
+    }
+}
+
+/// A row that can be clicked.
+#[derive(Component)]
+pub struct Choice(pub usize);
+
+/// The choices on the menu and the character screen.
+#[derive(Resource)]
+pub struct Creation {
+    pub page: Page,
+    /// The chosen row of the front page.
+    pub front: usize,
+    pub row: usize,
+    name: String,
+    /// Picks for body, background, skin, hair, hair colour, beard and clothes.
+    picks: [usize; 7],
+    /// Decides about the features of their face.
+    face: u32,
+}
+
+const COUNTS: [usize; 7] =
+    [2, Background::ALL.len(), SKINS.len(), HAIRS.len(), HAIR_COLORS.len(), 2, CLOTHS.len()];
 
 impl Creation {
     fn new(rng: &mut Rng) -> Self {
-        Self { row: 0, name: String::new(), picks: COUNTS.map(|count| rng.index(count)) }
+        Self {
+            page: Page::Front,
+            front: 0,
+            row: 0,
+            name: String::new(),
+            picks: COUNTS.map(|count| rng.index(count)),
+            face: rng.index(1 << 20) as u32,
+        }
     }
 
     pub fn identity(&self) -> Identity {
-        let [background, skin, hair, color, beard, cloth] = self.picks;
+        let [woman, background, skin, hair, color, beard, cloth] = self.picks;
         let name = self.name.trim();
         Identity {
             name: if name.is_empty() { "Stranger".into() } else { name.into() },
@@ -72,23 +143,77 @@ impl Creation {
                     Background::Miner => Outfit::Apron,
                     _ => Outfit::Tunic,
                 },
-                helm: false,
+                woman: woman == 1,
+                face: self.face,
+                ..Look::plain(Outfit::Tunic)
             },
         }
     }
 
+    /// Handles a key on the front page and the keybindings. Returns the row that
+    /// was chosen, unless this has dealt with it.
+    fn navigate(&mut self, key: &Key) -> Option<usize> {
+        match (self.page, key) {
+            (Page::Front, Key::ArrowDown | Key::Tab) => self.front = (self.front + 1) % 3,
+            (Page::Front, Key::ArrowUp) => self.front = (self.front + 2) % 3,
+            (Page::Front, Key::Enter) if self.front == 1 => self.page = Page::Keys,
+            (Page::Front, Key::Enter) => return Some(self.front),
+            (Page::Keys, Key::Enter | Key::Escape) => self.page = Page::Front,
+            _ => {}
+        }
+        None
+    }
+
+    /// The same for the mouse.
+    fn point(&mut self, under: Option<usize>, click: bool) -> Option<usize> {
+        if let (Page::Front, Some(row)) = (self.page, under) {
+            self.front = row;
+        }
+        // Outside of the rows, a click only closes the keybindings.
+        let hit = click && (self.page == Page::Keys || under.is_some());
+        if hit { self.navigate(&Key::Enter) } else { None }
+    }
+
+    /// Handles a key on the character screen. Returns whether life begins.
+    fn press(&mut self, key: &Key, text: Option<&str>) -> bool {
+        let row = self.row;
+        match key {
+            Key::ArrowDown | Key::Tab => self.row = (row + 1) % ROWS,
+            Key::ArrowUp => self.row = (row + ROWS - 1) % ROWS,
+            Key::ArrowLeft | Key::ArrowRight if PICKS.contains(&row) => {
+                let count = COUNTS[row - 1];
+                let step = if *key == Key::ArrowRight { 1 } else { count - 1 };
+                self.picks[row - 1] = (self.picks[row - 1] + step) % count;
+            }
+            Key::Enter if row == ROWS - 1 => return true,
+            Key::Enter => self.row = row + 1,
+            Key::Backspace if row == NAME_ROW => drop(self.name.pop()),
+            _ if row == NAME_ROW => {
+                for c in text.iter().flat_map(|t| t.chars()) {
+                    let fits = self.name.chars().count() < 18;
+                    if fits && (c.is_alphanumeric() || " '-".contains(c)) {
+                        self.name.push(c);
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
     /// Label and value of each row.
     pub fn rows(&self) -> [(&'static str, String); ROWS] {
-        let [background, skin, hair, color, beard, cloth] = self.picks;
+        let [woman, background, skin, hair, color, beard, cloth] = self.picks;
         let name =
             if self.row == NAME_ROW { format!("{}_", self.name) } else { self.identity().name };
         [
             ("Name", name),
+            ("Body", ["Man", "Woman"][woman].into()),
             ("You were a", format!("{:?}", Background::ALL[background])),
             ("Skin", format!("{}", skin + 1)),
             ("Hair", HAIRS[hair].1.into()),
             ("Hair color", HAIR_COLOR_NAMES[color].into()),
-            ("Beard", ["No", "Yes"][beard].into()),
+            ("Beard", if woman == 1 { "-" } else { ["No", "Yes"][beard] }.into()),
             ("Clothes", CLOTH_NAMES[cloth].into()),
             ("Begin", String::new()),
         ]
@@ -105,13 +230,15 @@ fn new_story(
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos() as u64);
     let seed = seed.0.unwrap_or(now);
     *story = Story::new(seed);
-    *creation = Creation::new(&mut Rng::new(seed ^ 0xC0FFEE));
+    let page = creation.page;
+    *creation = Creation { page, ..Creation::new(&mut Rng::new(seed ^ 0xC0FFEE)) };
     controls.captured = false;
     if let Ok(mut cursor) = cursor.single_mut() {
         set_cursor(&mut cursor, false);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn edit(
     mut typed: MessageReader<KeyboardInput>,
     mut creation: ResMut<Creation>,
@@ -120,38 +247,94 @@ fn edit(
     mut controls: ResMut<Controls>,
     mut cursor: Single<&mut CursorOptions>,
     playtest: Option<Res<crate::playtest::Playtest>>,
+    mut pointing: Pointing,
+    mut exit: MessageWriter<AppExit>,
 ) {
-    for key in typed.read().filter(|key| key.state.is_pressed()) {
-        let row = creation.row;
-        match &key.logical_key {
-            Key::ArrowDown | Key::Tab => creation.row = (row + 1) % ROWS,
-            Key::ArrowUp => creation.row = (row + ROWS - 1) % ROWS,
-            Key::ArrowLeft | Key::ArrowRight if (1..=6).contains(&row) => {
-                let count = COUNTS[row - 1];
-                let step = if key.logical_key == Key::ArrowRight { 1 } else { count - 1 };
-                creation.picks[row - 1] = (creation.picks[row - 1] + step) % count;
-            }
-            Key::Enter if row == ROWS - 1 => {
-                *identity = creation.identity();
-                controls.captured = true;
-                // Don't take the real mouse away during an automatic test.
-                if playtest.is_none() {
-                    set_cursor(&mut cursor, true);
-                }
-                next.set(Screen::Playing);
-            }
-            Key::Enter => creation.row = row + 1,
-            Key::Backspace if row == NAME_ROW => drop(creation.name.pop()),
-            _ if row == NAME_ROW => {
-                for c in key.text.iter().flat_map(|t| t.chars()) {
-                    let fits = creation.name.chars().count() < 18;
-                    if fits && (c.is_alphanumeric() || " '-".contains(c)) {
-                        creation.name.push(c);
-                    }
-                }
-            }
-            _ => {}
+    let mut keys: Vec<(Key, Option<String>)> = typed
+        .read()
+        .filter(|key| key.state.is_pressed())
+        .map(|key| (key.logical_key.clone(), key.text.as_ref().map(|t| t.to_string())))
+        .collect();
+    let (under, click) = pointing.read();
+    let mut chosen = None;
+    if creation.page != Page::Character {
+        chosen = creation.point(under, click);
+    } else if let Some(row) = under.filter(|_| click) {
+        creation.row = row;
+        if PICKS.contains(&row) {
+            keys.push((Key::ArrowRight, None));
+        } else if row == ROWS - 1 {
+            keys.push((Key::Enter, None));
         }
+    }
+    for (key, text) in keys {
+        if creation.page != Page::Character {
+            chosen = chosen.or(creation.navigate(&key));
+        } else if key == Key::Escape {
+            creation.page = Page::Front;
+        } else if creation.press(&key, text.as_deref()) {
+            *identity = creation.identity();
+            controls.captured = true;
+            // Don't take the real mouse away during an automatic test.
+            if playtest.is_none() {
+                set_cursor(&mut cursor, true);
+            }
+            next.set(Screen::Playing);
+        }
+    }
+    match chosen {
+        Some(0) => creation.page = Page::Character,
+        Some(_) => drop(exit.write(AppExit::Success)),
+        None => {}
+    }
+}
+
+/// Esc stops the game and shows the menu, with a way back.
+pub fn pause(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut pointing: Pointing,
+    mut creation: ResMut<Creation>,
+    mut controls: ResMut<Controls>,
+    mut cursor: Single<&mut CursorOptions>,
+    playtest: Option<Res<crate::playtest::Playtest>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let (under, click) = pointing.read();
+    let escape = keys.just_pressed(KeyCode::Escape);
+    if controls.captured {
+        if escape && controls.panel == Panel::None {
+            controls.captured = false;
+            (creation.page, creation.front) = (Page::Front, 0);
+            set_cursor(&mut cursor, false);
+        }
+        return;
+    }
+    let mut chosen = creation.point(under, click);
+    if escape && creation.page == Page::Front {
+        chosen = Some(0);
+    }
+    let pressed = [
+        (KeyCode::ArrowDown, Key::ArrowDown),
+        (KeyCode::KeyS, Key::ArrowDown),
+        (KeyCode::ArrowUp, Key::ArrowUp),
+        (KeyCode::KeyW, Key::ArrowUp),
+        (KeyCode::Enter, Key::Enter),
+        (KeyCode::Escape, Key::Escape),
+    ];
+    for (_, key) in pressed.iter().filter(|(code, _)| keys.just_pressed(*code)) {
+        chosen = chosen.or(creation.navigate(key));
+    }
+    match chosen {
+        Some(0) => {
+            controls.captured = true;
+            // This click isn't a blow.
+            pointing.mouse.reset(MouseButton::Left);
+            if playtest.is_none() {
+                set_cursor(&mut cursor, true);
+            }
+        }
+        Some(_) => drop(exit.write(AppExit::Success)),
+        None => {}
     }
 }
 
@@ -162,12 +345,21 @@ struct Preview;
 fn show_preview(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut binds: ResMut<Assets<SkinnedMeshInverseBindposes>>,
     materials: Res<Materials>,
     creation: Res<Creation>,
     old: Query<Entity, With<Preview>>,
     mut camera: Single<&mut Transform, With<Camera3d>>,
-    mut shown: Local<Option<[usize; 6]>>,
+    mut shown: Local<Option<[usize; 7]>>,
 ) {
+    if creation.page != Page::Character {
+        // The village, from where everyone sets out.
+        let eye = on_ground(START.x, START.y - 1.0) + Vec3::Y * 1.9;
+        let village = on_ground(START.x - 24.0, START.y + 2.0) + Vec3::Y * 2.6;
+        **camera = Transform::from_translation(eye).looking_at(village, Vec3::Y);
+        old.iter().for_each(|entity| commands.entity(entity).despawn());
+        return;
+    }
     let feet = on_ground(START.x - 2.0, START.y + 2.0);
     let eye = feet + Vec3::new(1.5, 1.45, 1.75);
     let side = (feet - eye).with_y(0.0).normalize().cross(Vec3::Y);
@@ -183,7 +375,8 @@ fn show_preview(
     let identity = creation.identity();
     let look = &identity.look;
     let yaw = (-(eye - feet).x).atan2(-(eye - feet).z) - 0.25;
-    let person = people::spawn(&mut commands, &mut meshes, &materials, look, feet, yaw, None);
+    let person =
+        people::spawn(&mut commands, &mut meshes, &mut binds, &materials, look, feet, yaw, None);
     commands.entity(person).insert((Life, Preview));
 }
 
@@ -193,8 +386,29 @@ fn remove_preview(mut commands: Commands, old: Query<Entity, With<Preview>>) {
     }
 }
 
-fn start_over(keys: Res<ButtonInput<KeyCode>>, mut next: ResMut<NextState<Screen>>) {
+fn start_over(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut next: ResMut<NextState<Screen>>,
+    mut creation: ResMut<Creation>,
+) {
     if keys.just_pressed(KeyCode::Enter) {
+        creation.page = Page::Character;
         next.set(Screen::Menu);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_menu_goes_to_the_keybindings_and_back() {
+        let mut menu = Creation::new(&mut Rng::new(1));
+        assert_eq!(menu.point(None, true), None);
+        assert_eq!(menu.navigate(&Key::Enter), Some(0));
+        menu.navigate(&Key::ArrowUp);
+        assert_eq!(menu.navigate(&Key::Enter), Some(2));
+        assert_eq!((menu.point(Some(1), true), menu.page), (None, Page::Keys));
+        assert_eq!((menu.navigate(&Key::Escape), menu.page), (None, Page::Front));
     }
 }

@@ -1,9 +1,14 @@
 //! Every item in the game: what it is called, what it does and how it looks.
 
 use crate::{
-    magic::Spell,
+    beast::Species,
+    body::{self, Piece},
+    brew::Brew,
+    magic::{School, Spell},
     meshes::{self, IRON, MeshBuilder, ROCK, TIMBER, ring},
+    people::Outfit,
     textures::Materials,
+    unique::{Grade, Power, Unique},
 };
 use bevy::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -15,12 +20,25 @@ pub enum Item {
     Axe,
     StonePickaxe,
     IronPickaxe,
+    Hoe,
     Dagger,
     IronSword,
+    Longsword,
     Greataxe,
+    MorningStar,
+    Spear,
+    Bow,
+    Crossbow,
+    Arrow,
+    /// For a crossbow.
+    Quarrel,
     Gambeson,
     MailHauberk,
     IronHelm,
+    /// What people wear when they aren't looking for trouble.
+    Clothes(Garment),
+    /// A weapon or armour like no other.
+    Unique(Unique),
     /// Teaches a spell to whoever reads it.
     Book(Spell),
     Bread,
@@ -28,31 +46,174 @@ pub enum Item {
     Mushroom,
     Berries,
     Stew,
+    RawMeat,
+    Roast,
     Bandage,
+    Potion(Brew),
+    Seeds(Crop),
+    Produce(Crop),
     Wood,
     Stone,
     IronOre,
     IronIngot,
     Herb,
     Flower,
+    /// The skin of an animal, with the fur on it.
+    Pelt(Species),
+    Antlers,
     Mug,
     Pot,
+    /// Not carried, but built on the spot.
+    Campfire,
     /// The village's stolen treasure. The number picks which one it is.
     Relic(u8),
     /// Something a villager has lost.
     Keepsake(u8),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Cut {
+    Tunic,
+    Apron,
+    Robe,
+    /// With fur and gold on it.
+    Noble,
+    Hood,
+    Boots,
+}
+
+impl Cut {
+    pub const ALL: [Self; 6] =
+        [Self::Tunic, Self::Apron, Self::Robe, Self::Noble, Self::Hood, Self::Boots];
+}
+
+/// A piece of clothing. Its colour is packed, so that it can be compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Garment {
+    pub cut: Cut,
+    dye: [u8; 3],
+}
+
+/// What the colours of cloth are called.
+const DYES: [(&str, Vec3); 9] = [
+    ("Green", Vec3::new(0.110, 0.125, 0.070)),
+    ("Rust-Red", Vec3::new(0.170, 0.060, 0.045)),
+    ("Grey-Blue", Vec3::new(0.070, 0.095, 0.130)),
+    ("Ochre", Vec3::new(0.220, 0.150, 0.070)),
+    ("Brown", Vec3::new(0.140, 0.120, 0.100)),
+    ("Black", Vec3::new(0.050, 0.047, 0.045)),
+    ("Crimson", Vec3::new(0.300, 0.025, 0.035)),
+    ("Blue", Vec3::new(0.047, 0.065, 0.220)),
+    ("Undyed", Vec3::new(0.400, 0.370, 0.310)),
+];
+
+impl Garment {
+    pub fn new(cut: Cut, color: Vec3) -> Self {
+        // All boots are the same leather.
+        let color = if cut == Cut::Boots { Vec3::ZERO } else { color };
+        let dye = color.to_array().map(|c| ((c / 0.6).clamp(0.0, 1.0).sqrt() * 255.0) as u8);
+        Self { cut, dye }
+    }
+
+    pub fn color(self) -> Vec3 {
+        Vec3::from(self.dye.map(|c| (c as f32 / 255.0).powi(2) * 0.6))
+    }
+
+    fn nearest(self) -> &'static (&'static str, Vec3) {
+        let root = |v: Vec3| Vec3::new(v.x.sqrt(), v.y.sqrt(), v.z.sqrt());
+        let far = |d: &&(&str, Vec3)| root(d.1).distance(root(self.color()));
+        DYES.iter().min_by(|a, b| far(a).total_cmp(&far(b))).unwrap()
+    }
+
+    fn looks() -> impl Iterator<Item = Self> {
+        Cut::ALL.into_iter().flat_map(|cut| DYES.map(|dye| Self::new(cut, dye.1)))
+    }
+
+    fn name(self) -> String {
+        let cut = match self.cut {
+            Cut::Boots => return "Leather Boots".into(),
+            Cut::Noble => "Fur-Trimmed Gown".into(),
+            cut => format!("{cut:?}"),
+        };
+        format!("{} {cut}", self.nearest().0)
+    }
+}
+
+/// What grows in a field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Crop {
+    Wheat,
+    Turnip,
+    Cabbage,
+}
+
+impl Crop {
+    pub const ALL: [Self; 3] = [Self::Wheat, Self::Turnip, Self::Cabbage];
+}
+
+/// How a weapon is used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Style {
+    #[default]
+    Swing,
+    TwoHanded,
+    Thrust,
+    Bow,
+    Crossbow,
+}
+
+impl Style {
+    /// What it shoots, if it does.
+    pub fn ammo(self) -> Option<Item> {
+        match self {
+            Self::Bow => Some(Item::Arrow),
+            Self::Crossbow => Some(Item::Quarrel),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Weapon {
+    pub style: Style,
     pub damage: f32,
     /// How many blows' worth of work one hit does.
     pub chop: u32,
     pub mine: u32,
     pub seconds: f32,
+    /// How far away it still hits.
+    pub reach: f32,
+    /// How hard it pushes people back.
+    pub push: f32,
+    pub power: Option<Power>,
 }
 
-pub const FISTS: Weapon = Weapon { damage: 5.0, chop: 0, mine: 0, seconds: 0.45 };
+impl Weapon {
+    /// Hard blows count for more than quick ones, but both help.
+    fn merit(self) -> f32 {
+        self.damage / self.seconds.sqrt()
+    }
+}
+
+/// What weapons and armour are compared by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    Strike,
+    /// Bows and crossbows need different things to shoot.
+    Shoot(Style),
+    Wear(Slot),
+}
+
+pub const FISTS: Weapon = Weapon {
+    style: Style::Swing,
+    damage: 5.0,
+    chop: 0,
+    mine: 0,
+    seconds: 0.45,
+    reach: 2.2,
+    push: 3.0,
+    power: None,
+};
 
 pub const RELICS: [&str; 5] = [
     "Founder's Bell",
@@ -79,9 +240,17 @@ impl Item {
             Axe,
             StonePickaxe,
             IronPickaxe,
+            Hoe,
             Dagger,
             IronSword,
+            Longsword,
             Greataxe,
+            MorningStar,
+            Spear,
+            Bow,
+            Crossbow,
+            Arrow,
+            Quarrel,
             Gambeson,
             MailHauberk,
             IronHelm,
@@ -90,7 +259,10 @@ impl Item {
             Mushroom,
             Berries,
             Stew,
+            RawMeat,
+            Roast,
             Bandage,
+            Antlers,
             Wood,
             Stone,
             IronOre,
@@ -99,34 +271,99 @@ impl Item {
             Flower,
             Mug,
             Pot,
+            Campfire,
         ];
-        all.extend(Spell::ALL.map(Book));
+        all.extend(Spell::looks().map(Book));
+        all.extend(crate::unique::Unique::looks().map(Unique));
+        all.extend(Garment::looks().map(Clothes));
+        all.extend(Species::ALL.map(Pelt));
+        all.extend(Brew::ALL.map(Potion));
+        all.extend(Crop::ALL.map(Seeds));
+        all.extend(Crop::ALL.map(Produce));
         all.extend((0..RELICS.len() as u8).map(Relic));
         all.extend((0..KEEPSAKES.len() as u8).map(Keepsake));
         all
     }
 
-    pub fn name(self) -> &'static str {
-        use Item::*;
+    /// The ordinary kind of thing that this is.
+    pub fn plain(self) -> Self {
+        if let Self::Unique(unique) = self { unique.plain() } else { self }
+    }
+
+    /// Something that looks just like it, out of `all`.
+    fn look(self) -> Self {
         match self {
+            Self::Unique(unique) => Self::Unique(unique.look()),
+            Self::Book(spell) => Self::Book(spell.look()),
+            Self::Clothes(g) => Self::Clothes(Garment::new(g.cut, g.nearest().1)),
+            _ => self,
+        }
+    }
+
+    /// Some of it, such as "3 Arrows".
+    pub fn many(self, count: u32) -> String {
+        let name = self.name();
+        if count == 1 {
+            return format!("1 {name}");
+        }
+        match self {
+            Item::Produce(Crop::Wheat) => format!("{count} Sheaves of Wheat"),
+            Item::Seeds(_)
+            | Item::Produce(_)
+            | Item::Coin
+            | Item::Arrow
+            | Item::Quarrel
+            | Item::Mushroom
+            | Item::Herb
+            | Item::Flower
+            | Item::Apple
+            | Item::Bandage
+            | Item::Potion(Brew::Healing)
+            | Item::Pelt(_)
+            | Item::IronIngot => format!("{count} {name}s"),
+            _ => format!("{count} {name}"),
+        }
+    }
+
+    pub fn name(self) -> String {
+        use Item::*;
+        let name = match self {
+            Unique(unique) => return unique.name(),
+            Book(spell) => return format!("Book: {}", spell.name()),
+            Clothes(garment) => return garment.name(),
             Coin => "Coin",
             Club => "Club",
             Axe => "Woodcutter's Axe",
             StonePickaxe => "Stone Pickaxe",
             IronPickaxe => "Iron Pickaxe",
+            Hoe => "Hoe",
             Dagger => "Dagger",
             IronSword => "Arming Sword",
+            Longsword => "Two-Handed Sword",
             Greataxe => "Long Axe",
+            MorningStar => "Morning Star",
+            Spear => "Spear",
+            Bow => "Bow",
+            Crossbow => "Crossbow",
+            Arrow => "Arrow",
+            Quarrel => "Quarrel",
             Gambeson => "Padded Gambeson",
             MailHauberk => "Mail Hauberk",
             IronHelm => "Iron Helm",
-            Book(spell) => spell.book(),
             Bread => "Bread",
             Apple => "Apple",
             Mushroom => "Mushroom",
             Berries => "Berries",
             Stew => "Stew",
+            RawMeat => "Raw Meat",
+            Roast => "Roast Meat",
+            Pelt(Species::Wolf) => "Wolf Pelt",
+            Pelt(Species::Fox) => "Fox Pelt",
+            Pelt(Species::Lion) => "Lion Skin",
+            Pelt(Species::Deer) => "Deer Hide",
+            Antlers => "Antlers",
             Bandage => "Bandage",
+            Potion(brew) => brew.name(),
             Wood => "Wood",
             Stone => "Stone",
             IronOre => "Iron Ore",
@@ -135,18 +372,72 @@ impl Item {
             Flower => "Flower",
             Mug => "Mug",
             Pot => "Pot",
+            Campfire => "Campfire",
+            Seeds(Crop::Wheat) => "Wheat Seed",
+            Seeds(Crop::Turnip) => "Turnip Seed",
+            Seeds(Crop::Cabbage) => "Cabbage Seed",
+            Produce(Crop::Wheat) => "Sheaf of Wheat",
+            Produce(Crop::Turnip) => "Turnip",
+            Produce(Crop::Cabbage) => "Cabbage",
             Relic(i) => RELICS[i as usize],
             Keepsake(i) => KEEPSAKES[i as usize],
+        };
+        name.into()
+    }
+
+    /// What there is to know about it, in a few words.
+    pub fn about(self) -> String {
+        let mut about = Vec::new();
+        if let Self::Unique(unique) = self {
+            about.push(format!("{:?}", unique.grade));
+        }
+        if let Some(weapon) = self.weapon() {
+            about.push(format!("damage {:.0}", weapon.damage));
+            about.push(format!("{:.1} s a blow", weapon.seconds));
+            about.extend(weapon.power.map(|p| p.describe().to_string()));
+        } else if let Some((_, stops)) = self.armor() {
+            about.push(format!("stops {:.0}%", stops * 100.0));
+            about.extend(self.ward().map(|p| p.describe().to_string()));
+        } else if let Self::Book(spell) = self {
+            about.push(spell.about());
+        } else if let Self::Potion(brew) = self {
+            about.push(brew.about());
+        } else if let Some(healing) = self.healing() {
+            about.push(format!("heals {healing:.0}"));
+        }
+        about.push(format!("{:.1} kg", self.weight()));
+        about.join(", ")
+    }
+
+    /// How many are sold at a time.
+    pub fn lot(self) -> u32 {
+        match self {
+            Self::Arrow | Self::Quarrel => 10,
+            Self::Seeds(_) => 5,
+            _ => 1,
         }
     }
 
     pub fn weight(self) -> f32 {
         use Item::*;
         match self {
-            Coin => 0.0,
+            Unique(unique) => unique.plain().weight() * unique.traits().heft,
+            Clothes(garment) => match garment.cut {
+                Cut::Hood => 0.3,
+                Cut::Robe | Cut::Noble => 2.0,
+                _ => 1.0,
+            },
+            Coin | Seeds(_) => 0.0,
+            Arrow | Quarrel => 0.05,
+            Hoe | Bow | Produce(_) | Campfire => 1.0,
+            Longsword | Spear | MorningStar => 3.0,
+            Crossbow => 4.0,
             Berries | Herb | Flower | Mushroom | Keepsake(_) | Bandage => 0.1,
-            Apple | Mug => 0.3,
-            Bread | Dagger => 0.6,
+            Apple | Mug | Potion(_) => 0.3,
+            Bread | Dagger | Roast => 0.6,
+            RawMeat | Pelt(Species::Fox) => 1.0,
+            Pelt(Species::Lion) => 4.0,
+            Pelt(_) | Antlers => 2.0,
             Stew | Pot => 1.0,
             Wood | Stone | IronIngot | Club | IronSword => 2.0,
             IronOre | Axe | StonePickaxe | IronPickaxe => 3.0,
@@ -161,12 +452,39 @@ impl Item {
     pub fn price(self) -> u32 {
         use Item::*;
         match self {
-            Coin | Relic(_) | Keepsake(_) => 0,
+            Coin | Relic(_) | Keepsake(_) | Campfire => 0,
+            Unique(unique) => {
+                let traits = unique.traits();
+                let extra = if traits.power.is_some() { 1.6 } else { 1.0 };
+                (unique.plain().price() as f32 * traits.strength.powi(2) * extra) as u32 + 1
+            }
+            Clothes(garment) => match garment.cut {
+                Cut::Tunic | Cut::Apron | Cut::Hood => 4,
+                Cut::Boots => 6,
+                Cut::Robe => 12,
+                Cut::Noble => 60,
+            },
+            Book(spell) => spell.price(),
+            Potion(brew) => brew.price(),
+            Arrow | Quarrel | Seeds(_) => 1,
+            Produce(_) => 5,
+            Hoe => 10,
+            Spear => 24,
+            Bow => 30,
+            MorningStar => 50,
+            Longsword | Crossbow => 65,
             Stone | Herb | Flower | Mushroom | Berries | Apple => 2,
             Wood | Mug => 3,
             Bread | Pot => 4,
             IronOre | Bandage | Club => 6,
             Stew => 8,
+            RawMeat => 4,
+            Roast => 9,
+            Pelt(Species::Deer) => 14,
+            Pelt(Species::Wolf) => 22,
+            Pelt(Species::Fox) => 30,
+            Pelt(Species::Lion) => 120,
+            Antlers => 26,
             StonePickaxe => 12,
             IronIngot | Axe | Dagger => 18,
             IronPickaxe => 40,
@@ -174,51 +492,118 @@ impl Item {
             Greataxe => 60,
             Gambeson => 35,
             IronHelm => 40,
-            Book(_) => 70,
             MailHauberk => 130,
         }
     }
 
     pub fn weapon(self) -> Option<Weapon> {
         use Item::*;
+        if let Unique(unique) = self {
+            let traits = unique.traits();
+            let plain = unique.plain().weapon()?;
+            let heavy = if traits.power == Some(Power::Staggering) { 7.0 } else { 0.0 };
+            return Some(Weapon {
+                damage: plain.damage * traits.strength,
+                seconds: plain.seconds * traits.slowness,
+                push: plain.push + heavy,
+                power: traits.power,
+                ..plain
+            });
+        }
         let (damage, chop, mine, seconds) = match self {
             Club => (11.0, 0, 0, 0.60),
             Axe => (13.0, 2, 0, 0.62),
             StonePickaxe => (9.0, 0, 1, 0.70),
             IronPickaxe => (13.0, 0, 2, 0.62),
+            Hoe => (8.0, 0, 0, 0.62),
             Dagger => (12.0, 0, 0, 0.38),
             IronSword => (20.0, 0, 0, 0.52),
+            Longsword => (31.0, 0, 0, 0.82),
             Greataxe => (30.0, 3, 0, 0.88),
+            MorningStar => (24.0, 0, 0, 0.70),
+            Spear => (17.0, 0, 0, 0.58),
+            Bow => (24.0, 0, 0, 0.80),
+            Crossbow => (38.0, 0, 0, 2.40),
             _ => return None,
         };
-        Some(Weapon { damage, chop, mine, seconds })
+        let (style, reach) = match self {
+            Longsword | Greataxe => (Style::TwoHanded, 2.8),
+            Spear => (Style::Thrust, 3.3),
+            Bow => (Style::Bow, 2.2),
+            Crossbow => (Style::Crossbow, 2.2),
+            Dagger => (Style::Swing, 2.2),
+            _ => (Style::Swing, 2.4),
+        };
+        let push = if self == MorningStar { 7.0 } else { 3.0 };
+        Some(Weapon { style, damage, chop, mine, seconds, reach, push, power: None })
+    }
+
+    /// What it can stand in for, and how good it is at that. Only things of
+    /// the same use can be compared.
+    fn merit(self) -> Option<(Purpose, f32)> {
+        if let Some((slot, stops)) = self.armor() {
+            return Some((Purpose::Wear(slot), stops));
+        }
+        let weapon = self.weapon()?;
+        let purpose = match weapon.style {
+            Style::Bow | Style::Crossbow => Purpose::Shoot(weapon.style),
+            _ => Purpose::Strike,
+        };
+        Some((purpose, weapon.merit()))
     }
 
     /// Where it is worn, and the share of every blow it takes.
     pub fn armor(self) -> Option<(Slot, f32)> {
         match self {
+            Item::Unique(unique) => {
+                let (slot, stops) = unique.plain().armor()?;
+                Some((slot, stops * (0.6 + 0.4 * unique.traits().strength)))
+            }
             Item::Gambeson => Some((Slot::Body, 0.18)),
             Item::MailHauberk => Some((Slot::Body, 0.38)),
             Item::IronHelm => Some((Slot::Head, 0.14)),
+            // Better than bare skin.
+            Item::Clothes(garment) => Some(match garment.cut {
+                Cut::Hood => (Slot::Head, 0.02),
+                Cut::Boots => (Slot::Feet, 0.02),
+                Cut::Tunic => (Slot::Clothes, 0.02),
+                _ => (Slot::Clothes, 0.03),
+            }),
             _ => None,
         }
+    }
+
+    /// What a piece of armour does besides stopping blows.
+    pub fn ward(self) -> Option<Power> {
+        let Item::Unique(unique) = self else { return None };
+        self.armor().and(unique.traits().power)
     }
 
     /// How it lies when put down on the ground.
     pub fn lying(self) -> Quat {
         match self.armor() {
-            Some((Slot::Body, _)) => Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            Some((Slot::Body | Slot::Clothes, _)) => {
+                Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+            }
             _ => Quat::IDENTITY,
         }
+    }
+
+    /// Things that heal or help and aren't a meal.
+    pub fn is_remedy(self) -> bool {
+        matches!(self, Self::Potion(_) | Self::Bandage)
     }
 
     /// Health restored by eating or using it.
     pub fn healing(self) -> Option<f32> {
         use Item::*;
         Some(match self {
+            RawMeat => 3.0,
+            Roast => 38.0,
             Berries => 6.0,
             Mushroom => 8.0,
-            Apple => 10.0,
+            Apple | Produce(Crop::Turnip) => 10.0,
+            Produce(Crop::Cabbage) => 14.0,
             Bread => 20.0,
             Bandage => 35.0,
             Stew => 50.0,
@@ -229,8 +614,11 @@ impl Item {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
+    /// Under the armour.
+    Clothes,
     Body,
     Head,
+    Feet,
 }
 
 /// Places where some things have to be made.
@@ -239,48 +627,58 @@ pub enum Station {
     Anywhere,
     Fire,
     Forge,
+    Anvil,
 }
 
 pub struct Recipe {
     pub makes: Item,
+    /// How many at once.
+    pub count: u32,
     pub needs: &'static [(Item, u32)],
     pub at: Station,
 }
 
-pub const RECIPES: &[Recipe] = &[
-    Recipe { makes: Item::Club, needs: &[(Item::Wood, 2)], at: Station::Anywhere },
-    Recipe {
-        makes: Item::StonePickaxe,
-        needs: &[(Item::Wood, 2), (Item::Stone, 3)],
-        at: Station::Anywhere,
-    },
-    Recipe { makes: Item::Axe, needs: &[(Item::Wood, 2), (Item::Stone, 2)], at: Station::Anywhere },
-    Recipe { makes: Item::Bandage, needs: &[(Item::Herb, 2)], at: Station::Anywhere },
-    Recipe { makes: Item::Stew, needs: &[(Item::Mushroom, 2), (Item::Herb, 1)], at: Station::Fire },
-    Recipe {
-        makes: Item::IronIngot,
-        needs: &[(Item::IronOre, 2), (Item::Wood, 1)],
-        at: Station::Forge,
-    },
-    Recipe { makes: Item::Dagger, needs: &[(Item::IronIngot, 1)], at: Station::Forge },
-    Recipe {
-        makes: Item::IronPickaxe,
-        needs: &[(Item::IronIngot, 2), (Item::Wood, 2)],
-        at: Station::Forge,
-    },
-    Recipe {
-        makes: Item::IronSword,
-        needs: &[(Item::IronIngot, 3), (Item::Wood, 1)],
-        at: Station::Forge,
-    },
-    Recipe {
-        makes: Item::Greataxe,
-        needs: &[(Item::IronIngot, 4), (Item::Wood, 3)],
-        at: Station::Forge,
-    },
-    Recipe { makes: Item::IronHelm, needs: &[(Item::IronIngot, 2)], at: Station::Forge },
-    Recipe { makes: Item::MailHauberk, needs: &[(Item::IronIngot, 6)], at: Station::Forge },
-];
+const fn recipe(makes: Item, count: u32, needs: &'static [(Item, u32)], at: Station) -> Recipe {
+    Recipe { makes, count, needs, at }
+}
+
+pub const RECIPES: &[Recipe] = {
+    use Item::*;
+    use Station::*;
+    &[
+        recipe(Club, 1, &[(Wood, 2)], Anywhere),
+        recipe(StonePickaxe, 1, &[(Wood, 2), (Stone, 3)], Anywhere),
+        recipe(Axe, 1, &[(Wood, 2), (Stone, 2)], Anywhere),
+        recipe(Hoe, 1, &[(Wood, 2), (Stone, 1)], Anywhere),
+        recipe(Spear, 1, &[(Wood, 2), (Stone, 1)], Anywhere),
+        recipe(Bow, 1, &[(Wood, 3)], Anywhere),
+        recipe(Arrow, 6, &[(Wood, 1), (Stone, 1)], Anywhere),
+        recipe(Campfire, 1, &[(Wood, 3)], Anywhere),
+        recipe(Bandage, 1, &[(Herb, 2)], Anywhere),
+        recipe(Gambeson, 1, &[(Pelt(Species::Deer), 3)], Anywhere),
+        recipe(Stew, 1, &[(Mushroom, 2), (Herb, 1)], Fire),
+        recipe(Stew, 1, &[(Produce(Crop::Turnip), 1), (Produce(Crop::Cabbage), 1)], Fire),
+        recipe(Stew, 1, &[(RawMeat, 1), (Herb, 1)], Fire),
+        recipe(Roast, 1, &[(RawMeat, 1)], Fire),
+        recipe(Bread, 2, &[(Produce(Crop::Wheat), 2)], Fire),
+        recipe(Potion(Brew::Healing), 1, &[(Herb, 3), (Berries, 1)], Fire),
+        recipe(Potion(Brew::Clarity), 1, &[(Flower, 3), (Herb, 1)], Fire),
+        recipe(Potion(Brew::Strength), 1, &[(Mushroom, 3), (Berries, 1)], Fire),
+        recipe(Potion(Brew::Haste), 1, &[(Berries, 3), (Flower, 1)], Fire),
+        recipe(Potion(Brew::Stoneskin), 1, &[(Mushroom, 2), (Stone, 1), (Herb, 1)], Fire),
+        recipe(IronIngot, 1, &[(IronOre, 2), (Wood, 1)], Forge),
+        recipe(Dagger, 1, &[(IronIngot, 1)], Anvil),
+        recipe(Quarrel, 8, &[(IronIngot, 1), (Wood, 1)], Anvil),
+        recipe(IronPickaxe, 1, &[(IronIngot, 2), (Wood, 2)], Anvil),
+        recipe(MorningStar, 1, &[(IronIngot, 2), (Wood, 2)], Anvil),
+        recipe(IronSword, 1, &[(IronIngot, 3), (Wood, 1)], Anvil),
+        recipe(Longsword, 1, &[(IronIngot, 4), (Wood, 1)], Anvil),
+        recipe(Greataxe, 1, &[(IronIngot, 4), (Wood, 3)], Anvil),
+        recipe(Crossbow, 1, &[(IronIngot, 1), (Wood, 4)], Anvil),
+        recipe(IronHelm, 1, &[(IronIngot, 2)], Anvil),
+        recipe(MailHauberk, 1, &[(IronIngot, 6)], Anvil),
+    ]
+};
 
 #[derive(Resource, Default, Clone)]
 pub struct Inventory {
@@ -346,6 +744,40 @@ impl Inventory {
         self.equipped == Some(item) || self.worn.contains(&item)
     }
 
+    /// Whether a weapon or a piece of armour beats everything of its kind in
+    /// here. Having nothing of the kind means fists, or bare skin.
+    pub fn improved_by(&self, item: Item) -> bool {
+        let Some((purpose, merit)) = item.merit() else { return false };
+        let bare = if purpose == Purpose::Strike { FISTS.merit() } else { 0.0 };
+        let best = self
+            .iter()
+            .filter_map(|(mine, _)| mine.merit())
+            .filter(|mine| mine.0 == purpose)
+            .fold(bare, |best, mine| best.max(mine.1));
+        // Not for a difference that nobody would notice.
+        merit > best * 1.01
+    }
+
+    /// Whether something in here is the best of its kind. There has to be a
+    /// worse one to compare it with, so a single thing never is. Equals share
+    /// the honour.
+    pub fn best_of_kind(&self, item: Item) -> bool {
+        let Some((purpose, merit)) = item.merit() else { return false };
+        let mut beats_any = false;
+        for (other, _) in self.iter().filter(|&(other, _)| other != item) {
+            match other.merit() {
+                Some((same, theirs)) if same == purpose => {
+                    if theirs > merit * 1.01 {
+                        return false;
+                    }
+                    beats_any |= merit > theirs * 1.01;
+                }
+                _ => {}
+            }
+        }
+        beats_any
+    }
+
     /// The share of a blow that armour takes.
     pub fn protection(&self) -> f32 {
         self.worn.iter().filter_map(|item| item.armor()).map(|a| a.1).sum()
@@ -355,14 +787,19 @@ impl Inventory {
         recipe.needs.iter().all(|&(item, count)| self.count(item) >= count)
     }
 
-    pub fn make(&mut self, recipe: &Recipe) -> bool {
+    /// Whether armour with this power is being worn.
+    pub fn warded(&self, power: Power) -> bool {
+        self.worn.iter().any(|item| item.ward() == Some(power))
+    }
+
+    /// Uses up what a recipe needs, or changes nothing and returns false.
+    pub fn spend(&mut self, recipe: &Recipe) -> bool {
         if !self.can_make(recipe) {
             return false;
         }
         for &(item, count) in recipe.needs {
             self.take(item, count);
         }
-        self.add(recipe.makes, 1);
         true
     }
 }
@@ -377,7 +814,7 @@ impl ItemModels {
     }
 
     pub fn get(&self, item: Item) -> (Mesh3d, MeshMaterial3d<StandardMaterial>) {
-        let (mesh, material) = &self.0[&item];
+        let (mesh, material) = &self.0[&item.look()];
         (Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()))
     }
 }
@@ -399,7 +836,19 @@ fn model(
     let clay = Vec3::new(0.34, 0.17, 0.10);
     let gold = Vec3::new(0.70, 0.45, 0.12);
     let green = Vec3::new(0.12, 0.20, 0.06);
+    // Better things shine, and the best have gold on them.
+    let grade = if let Unique(unique) = item { Some(unique.grade) } else { None };
+    let iron = match grade {
+        Some(Grade::Worn) => Vec3::new(0.150, 0.115, 0.090),
+        Some(Grade::Fine) => IRON * 1.25,
+        Some(Grade::Rare) => Vec3::new(0.26, 0.29, 0.36),
+        Some(Grade::Fabled) => IRON * 1.7,
+        None => IRON,
+    };
+    let trim = if grade >= Some(Grade::Rare) { gold } else { iron * 0.75 };
+    let item = item.plain();
     let material = match item {
+        Unique(_) => unreachable!("`plain` is never unique"),
         Wood => return (meshes.add(meshes::log()), materials.bark.clone()),
         Coin => {
             m.loft(&[ring(0.0, 0.0, 0.018, 0.018, gold), ring(0.005, 0.0, 0.018, 0.018, gold)], 12);
@@ -419,16 +868,16 @@ fn model(
             let big: f32 = if item == Greataxe { 1.5 } else { 1.0 };
             let head = 0.46 * if item == Greataxe { 1.35 } else { 1.0 };
             handle(&mut m, -0.2, head + 0.07, 0.016 * big.min(1.2));
-            m.block(up(head), Vec3::new(0.034, 0.07, 0.07) * big, Quat::IDENTITY, IRON * 0.7);
-            wedge(&mut m, head, 0.02, 0.17 * big, 0.030 * big, 0.085 * big);
+            m.block(up(head), Vec3::new(0.034, 0.07, 0.07) * big, Quat::IDENTITY, iron * 0.7);
+            wedge(&mut m, iron, head, 0.02, 0.17 * big, 0.030 * big, 0.085 * big);
             if item == Greataxe {
-                wedge(&mut m, head, -0.02, -0.17 * big, 0.030 * big, 0.085 * big);
+                wedge(&mut m, iron, head, -0.02, -0.17 * big, 0.030 * big, 0.085 * big);
             }
             &materials.metal
         }
         StonePickaxe | IronPickaxe => {
             handle(&mut m, -0.2, 0.52, 0.017);
-            let color = if item == StonePickaxe { ROCK } else { IRON };
+            let color = if item == StonePickaxe { ROCK } else { iron };
             let p = |z: f32, y: f32| Vec3::new(0.0, y, z);
             m.limb(
                 &[p(-0.27, 0.40), p(-0.13, 0.46), p(0.0, 0.475), p(0.13, 0.46), p(0.27, 0.40)],
@@ -438,19 +887,105 @@ fn model(
             );
             if item == StonePickaxe { &materials.stone } else { &materials.metal }
         }
-        Dagger | IronSword => {
-            let (length, width) = if item == Dagger { (0.24, 0.018) } else { (0.78, 0.026) };
-            handle(&mut m, -0.09, 0.06, 0.014);
-            m.ellipsoid(up(-0.105), Vec3::splat(0.022), IRON * 0.8);
-            m.block(
-                up(0.07),
-                Vec3::new(0.026, 0.022, 0.05 + width * 4.0),
-                Quat::IDENTITY,
-                IRON * 0.7,
+        Hoe => {
+            handle(&mut m, -0.3, 0.86, 0.015);
+            m.block(up(0.84), Vec3::new(0.03, 0.05, 0.06), Quat::IDENTITY, iron * 0.7);
+            let tilt = Quat::from_rotation_x(-0.35);
+            m.block(Vec3::new(0.0, 0.79, -0.09), Vec3::new(0.15, 0.17, 0.012), tilt, iron);
+            &materials.metal
+        }
+        MorningStar => {
+            handle(&mut m, -0.18, 0.50, 0.017);
+            m.limb(&[up(0.42), up(0.52)], &[0.022, 0.026], 8, trim);
+            m.ellipsoid(up(0.58), Vec3::splat(0.068), iron);
+            for i in 0..14 {
+                // Spread evenly over a ball.
+                let y = 1.0 - (i as f32 + 0.5) / 7.0;
+                let out = Vec2::from_angle(i as f32 * 2.4) * (1.0 - y * y).sqrt();
+                let way = Vec3::new(out.x, y, out.y);
+                m.limb(
+                    &[up(0.58) + way * 0.05, up(0.58) + way * 0.115],
+                    &[0.016, 0.001],
+                    5,
+                    iron * 1.3,
+                );
+            }
+            &materials.metal
+        }
+        Spear => {
+            handle(&mut m, -0.75, 1.05, 0.014);
+            m.limb(&[up(1.0), up(1.1)], &[0.019, 0.012], 8, trim);
+            let blade = [(1.08, 0.4), (1.16, 1.0), (1.36, 0.05)]
+                .map(|(y, w)| ring(y, 0.0, 0.006, 0.034 * w, iron * 1.35));
+            m.loft(&blade, 8);
+            &materials.metal
+        }
+        Bow => {
+            let bend = |t: f32| Vec3::new(0.0, t * 0.68, -0.13 + 0.17 * t * t);
+            let along: Vec<f32> = (-6..=6).map(|i| i as f32 / 6.0).collect();
+            let points: Vec<Vec3> = along.iter().map(|&t| bend(t) + Vec3::Z * 0.13).collect();
+            let radii: Vec<f32> = along.iter().map(|t| 0.017 - 0.010 * t.abs()).collect();
+            m.limb(&points, &radii, 8, TIMBER * 1.3);
+            let ends = [points[0], points[12]];
+            m.limb(&ends, &[0.002; 2], 4, Vec3::new(0.5, 0.45, 0.35));
+            m.limb(
+                &[up(-0.06), up(0.06)],
+                &[0.021; 2],
+                8,
+                if grade.is_some() { trim } else { TIMBER * 0.6 },
             );
+            &materials.cloth
+        }
+        Crossbow => {
+            let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+            m.block(p(0.0, 0.02, -0.12), p(0.045, 0.055, 0.78), Quat::IDENTITY, TIMBER * 1.2);
+            let bow = [
+                p(-0.36, 0.03, -0.30),
+                p(-0.2, 0.03, -0.41),
+                p(0.0, 0.03, -0.45),
+                p(0.2, 0.03, -0.41),
+                p(0.36, 0.03, -0.30),
+            ];
+            m.limb(&bow, &[0.008, 0.014, 0.018, 0.014, 0.008], 7, iron);
+            m.limb(
+                &[bow[0], p(0.0, 0.055, -0.12), bow[4]],
+                &[0.003; 3],
+                4,
+                Vec3::new(0.5, 0.45, 0.35),
+            );
+            m.limb(&[p(0.0, 0.03, -0.45), p(0.0, 0.03, -0.55)], &[0.012, 0.030], 7, trim);
+            m.limb(&[p(0.0, 0.0, 0.05), p(0.0, -0.09, 0.12)], &[0.007, 0.005], 5, iron);
+            &materials.metal
+        }
+        Arrow | Quarrel => {
+            let long = if item == Arrow { 0.36 } else { 0.17 };
+            m.limb(&[up(-long), up(long)], &[0.0055; 2], 5, TIMBER * 1.5);
+            m.limb(&[up(long), up(long + 0.05)], &[0.012, 0.001], 5, IRON);
+            for turn in 0..3 {
+                let turn = Quat::from_rotation_y(turn as f32 * 2.094);
+                let feather = Vec3::new(0.001, 0.1, 0.05);
+                m.block(
+                    up(0.07 - long) + turn * Vec3::Z * 0.02,
+                    feather,
+                    turn,
+                    Vec3::new(0.5, 0.46, 0.4),
+                );
+            }
+            &materials.cloth
+        }
+        Dagger | IronSword | Longsword => {
+            let (length, width) = match item {
+                Dagger => (0.24, 0.018),
+                IronSword => (0.78, 0.026),
+                _ => (1.06, 0.031),
+            };
+            let end = if item == Longsword { -0.24 } else { -0.09 };
+            handle(&mut m, end, 0.06, 0.014);
+            m.ellipsoid(up(end - 0.015), Vec3::splat(0.022), trim);
+            m.block(up(0.07), Vec3::new(0.026, 0.022, 0.05 + width * 4.0), Quat::IDENTITY, trim);
             // A blade with a raised middle and a point.
             let blade: Vec<_> = [(0.08, 1.0), (0.08 + length * 0.85, 0.8), (0.08 + length, 0.05)]
-                .map(|(y, w)| ring(y, 0.0, 0.005, width * w, IRON * 1.35))
+                .map(|(y, w)| ring(y, 0.0, 0.005, width * w, iron * 1.35))
                 .to_vec();
             m.loft(&blade, 8);
             &materials.metal
@@ -514,6 +1049,109 @@ fn model(
             m.disc(up(0.152 * s), Vec3::Y, 0.055 * s, 12, filling);
             &materials.plaster
         }
+        Potion(brew) => {
+            // A round clay flask, with a rag around the neck in the colour of
+            // what is in it.
+            let shape = [(0.0, 0.03), (0.03, 0.058), (0.07, 0.060), (0.11, 0.030), (0.15, 0.022)];
+            m.loft(&shape.map(|(y, r)| ring(y, 0.0, r, r, clay * 0.8)), 14);
+            m.loft(
+                &[(0.108, 0.034), (0.135, 0.028)].map(|(y, r)| ring(y, 0.0, r, r, brew.color())),
+                12,
+            );
+            m.limb(&[up(0.145), up(0.172)], &[0.017, 0.019], 8, TIMBER * 1.4);
+            &materials.plaster
+        }
+        Seeds(_) => {
+            m.ellipsoid(up(0.05), Vec3::new(0.05, 0.055, 0.045), Vec3::new(0.42, 0.33, 0.2));
+            m.limb(&[up(0.09), up(0.13)], &[0.012, 0.03], 7, Vec3::new(0.42, 0.33, 0.2));
+            &materials.cloth
+        }
+        Produce(crop) => {
+            crate::craft::plant(&mut m, crop, 1.0);
+            &materials.plain
+        }
+        Campfire => {
+            for i in 0..5 {
+                let out = Vec2::from_angle(i as f32 * 1.26) * 0.3;
+                m.limb(&[Vec3::new(out.x, 0.0, out.y), up(0.3)], &[0.05, 0.04], 6, TIMBER);
+            }
+            &materials.bark
+        }
+        RawMeat | Roast => {
+            // A leg, with the bone sticking out.
+            let flesh = if item == Roast {
+                Vec3::new(0.17, 0.075, 0.030)
+            } else {
+                Vec3::new(0.34, 0.050, 0.045)
+            };
+            let bone = Vec3::new(0.62, 0.55, 0.43);
+            m.ellipsoid(Vec3::new(-0.03, 0.055, 0.0), Vec3::new(0.105, 0.052, 0.070), flesh);
+            m.ellipsoid(Vec3::new(0.05, 0.045, 0.0), Vec3::new(0.070, 0.036, 0.045), flesh * 1.15);
+            m.limb(
+                &[Vec3::new(0.05, 0.045, 0.0), Vec3::new(0.17, 0.040, 0.01)],
+                &[0.013, 0.011],
+                7,
+                bone,
+            );
+            for z in [0.0, 0.022] {
+                m.ellipsoid(Vec3::new(0.175, 0.040, z), Vec3::splat(0.016), bone);
+            }
+            &materials.plain
+        }
+        Pelt(species) => {
+            let (back, belly, size) = match species {
+                Species::Wolf => ((0.10, 0.088, 0.075), (0.30, 0.26, 0.20), 0.85),
+                Species::Fox => ((0.33, 0.105, 0.026), (0.55, 0.50, 0.43), 0.55),
+                Species::Lion => ((0.33, 0.205, 0.092), (0.48, 0.37, 0.24), 1.2),
+                Species::Deer => ((0.19, 0.092, 0.042), (0.42, 0.33, 0.23), 1.0),
+            };
+            let (back, belly) = (Vec3::from(back), Vec3::from(belly));
+            // Spread out flat, with four legs, a neck and a tail.
+            let edge = |a: f32| {
+                let leg = (-((a.cos().abs() - 0.70) / 0.13).powi(2)).exp();
+                let ends = a.sin().abs().powi(24);
+                let r = 0.24 + 0.17 * leg + 0.17 * ends + 0.012 * (a * 23.0).sin();
+                Vec3::new(a.cos() * r, 0.0, a.sin() * r * 1.35) * size
+            };
+            let mut rings = Vec::new();
+            for (share, high) in [(0.35, 0.030), (0.72, 0.026), (1.0, 0.004)] {
+                let row: Vec<u32> = (0..64)
+                    .map(|i| {
+                        let p = edge(i as f32 / 64.0 * std::f32::consts::TAU) * share;
+                        let wave = 0.008 * (p.x * 31.0).sin() * (p.z * 27.0).cos();
+                        let color = back.lerp(belly, (share - 0.5).max(0.0) * 1.7);
+                        m.vertex(p + up(high + wave), Vec3::Y, color, p.xz() * 3.0)
+                    })
+                    .collect();
+                rings.push(row);
+            }
+            let middle = m.vertex(up(0.032), Vec3::Y, back * 0.8, Vec2::ZERO);
+            for i in 0..64 {
+                let j = (i + 1) % 64;
+                m.triangle(middle, rings[0][j], rings[0][i]);
+                for pair in rings.windows(2) {
+                    m.triangle(pair[0][i], pair[0][j], pair[1][j]);
+                    m.triangle(pair[0][i], pair[1][j], pair[1][i]);
+                }
+            }
+            &materials.cloth
+        }
+        Antlers => {
+            let horn = Vec3::new(0.33, 0.25, 0.17);
+            for side in [-1.0, 1.0] {
+                let p = |x: f32, y: f32, z: f32| Vec3::new(side * x, y, z);
+                let beam = [p(0.03, 0.03, 0.0), p(0.15, 0.10, 0.10), p(0.26, 0.08, 0.30)];
+                m.limb(&beam, &[0.018, 0.015, 0.006], 7, horn);
+                for (from, to) in [
+                    (beam[0].lerp(beam[1], 0.4), p(0.10, 0.18, -0.08)),
+                    (beam[1], p(0.24, 0.22, 0.06)),
+                    (beam[1].lerp(beam[2], 0.6), p(0.31, 0.19, 0.22)),
+                ] {
+                    m.limb(&[from, to], &[0.011, 0.003], 6, horn * 1.3);
+                }
+            }
+            &materials.plain
+        }
         Bandage => {
             m.loft(
                 &[(0.0, 0.035), (0.06, 0.035)]
@@ -536,46 +1174,35 @@ fn model(
         }
         Gambeson | MailHauberk => {
             // As if hanging on a stand, with its hem at the origin.
-            let color = if item == Gambeson { Vec3::new(0.36, 0.29, 0.19) } else { IRON * 0.6 };
-            let shape = [
-                (0.0, 0.215, 0.130, 0.8),
-                (0.30, 0.175, 0.105, 1.0),
-                (0.42, 0.180, 0.108, 1.0),
-                (0.62, 0.205, 0.115, 1.05),
-                (0.72, 0.170, 0.090, 1.05),
-                (0.77, 0.075, 0.065, 0.9),
-            ];
-            m.loft(&shape.map(|(y, rx, rz, shade)| ring(y, 0.0, rx, rz, color * shade)), 18);
-            for side in [-1.0, 1.0] {
-                let p = |x: f32, y: f32| Vec3::new(x * side, y, 0.0);
-                let sleeve = [p(0.15, 0.68), p(0.25, 0.58), p(0.31, 0.40), p(0.33, 0.26)];
-                m.limb(&sleeve, &[0.070, 0.066, 0.058, 0.052], 10, color * 0.95);
-            }
-            if item == Gambeson {
-                // Rows of stitches hold the padding in place.
-                for i in -3..=3 {
-                    let x = i as f32 * 0.05;
-                    let z =
-                        |r: f32, deep: f32| -deep * (1.0 - (x / r).powi(2)).max(0.0).sqrt() - 0.002;
-                    let seam = [
-                        Vec3::new(x, 0.03, z(0.213, 0.129)),
-                        Vec3::new(x, 0.32, z(0.175, 0.105)),
-                        Vec3::new(x, 0.60, z(0.203, 0.114)),
-                    ];
-                    m.limb(&seam, &[0.004; 3], 4, color * 0.45);
-                }
-            }
-            if item == Gambeson { &materials.cloth } else { &materials.metal }
+            let color = match (item, grade) {
+                (Gambeson, Some(Grade::Rare)) => Vec3::new(0.12, 0.16, 0.30),
+                (Gambeson, Some(Grade::Fabled)) => Vec3::new(0.38, 0.05, 0.05),
+                (Gambeson, _) => Vec3::new(0.36, 0.29, 0.19),
+                _ => iron,
+            };
+            let outfit = if item == Gambeson { Outfit::Leather } else { Outfit::Mail };
+            let mesh = body::empty(Piece::Outfit(outfit), color);
+            return (meshes.add(mesh), materials.people.clone());
+        }
+        Clothes(garment) => {
+            let piece = match garment.cut {
+                Cut::Boots => Piece::Boots,
+                Cut::Hood => Piece::Hood,
+                cut => Piece::Outfit(cut.into()),
+            };
+            let mesh = body::empty(piece, garment.color());
+            return (meshes.add(mesh), materials.people.clone());
         }
         IronHelm => {
-            crate::people::helm(&mut m, up(-0.13));
-            &materials.metal
+            let mesh = body::empty(Piece::Helm, iron);
+            return (meshes.add(mesh), materials.people.clone());
         }
         Book(spell) => {
-            let hide = match spell {
-                Spell::Fire => Vec3::new(0.24, 0.045, 0.025),
-                Spell::Mend => Vec3::new(0.10, 0.13, 0.05),
-                Spell::Gust => Vec3::new(0.06, 0.09, 0.15),
+            let hide = match spell.school {
+                School::Fire => Vec3::new(0.24, 0.045, 0.025),
+                School::Poison => Vec3::new(0.07, 0.13, 0.04),
+                School::Holy => Vec3::new(0.44, 0.38, 0.26),
+                School::Heal => Vec3::new(0.10, 0.22, 0.30),
             };
             let page = Vec3::new(0.52, 0.45, 0.31);
             let flat = Quat::IDENTITY;
@@ -606,7 +1233,7 @@ fn model(
 }
 
 /// An axe blade reaching from the handle to `front`, widening on the way.
-fn wedge(m: &mut MeshBuilder, y: f32, back: f32, front: f32, neck: f32, edge: f32) {
+fn wedge(m: &mut MeshBuilder, iron: Vec3, y: f32, back: f32, front: f32, neck: f32, edge: f32) {
     for side in [1.0, -1.0] {
         let n = Vec3::new(side, 0.0, -0.12 * front.signum()).normalize();
         let corners = [
@@ -618,7 +1245,7 @@ fn wedge(m: &mut MeshBuilder, y: f32, back: f32, front: f32, neck: f32, edge: f3
         ];
         let [a, b, c, d, e] = corners.map(|p| {
             let bright = if p.x == 0.0 { 1.6 } else { 0.8 };
-            m.vertex(p, n, IRON * bright, Vec2::new(p.z, p.y) * 4.0)
+            m.vertex(p, n, iron * bright, Vec2::new(p.z, p.y) * 4.0)
         });
         m.triangle(a, b, c);
         m.triangle(a, c, d);
@@ -629,6 +1256,23 @@ fn wedge(m: &mut MeshBuilder, y: f32, back: f32, front: f32, neck: f32, edge: f3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clothes_keep_their_colour_and_go_under_armour() {
+        for color in crate::people::CLOTHS {
+            let garment = Garment::new(Cut::Tunic, color);
+            assert!(garment.color().distance(color) < 0.01, "{color} {}", garment.color());
+            assert!(Item::all().contains(&Item::Clothes(garment).look()));
+        }
+        let mut bag = Inventory::default();
+        let [tunic, robe] = [Cut::Tunic, Cut::Robe]
+            .map(|cut| Item::Clothes(Garment::new(cut, crate::people::CLOTHS[0])));
+        for item in [tunic, robe, Item::MailHauberk] {
+            bag.add(item, 1);
+            bag.wear(item);
+        }
+        assert_eq!(bag.worn, [robe, Item::MailHauberk]);
+    }
 
     #[test]
     fn items_stack_and_can_be_taken() {
@@ -658,6 +1302,46 @@ mod tests {
     }
 
     #[test]
+    fn better_things_are_told_from_worse_ones_of_the_same_use() {
+        let mut bag = Inventory::default();
+        assert!(bag.improved_by(Item::Club) && bag.improved_by(Item::IronHelm));
+        assert!(!bag.improved_by(Item::Bread) && !bag.improved_by(Item::Arrow));
+        bag.add(Item::IronSword, 1);
+        for (item, better) in [
+            (Item::IronSword, false),
+            (Item::Dagger, false),
+            (Item::Longsword, true),
+            // Of no use against a sword, but there is no bow yet.
+            (Item::Bow, true),
+        ] {
+            assert_eq!(bag.improved_by(item), better, "{item:?}");
+        }
+        bag.add(Item::MailHauberk, 1);
+        assert!(!bag.improved_by(Item::Gambeson) && bag.improved_by(Item::IronHelm));
+        let mut rng = crate::terrain::Rng::new(4);
+        let fabled = Item::IronSword.unique(&mut rng, crate::unique::Grade::Fabled);
+        assert!(bag.improved_by(fabled));
+        bag.add(fabled, 1);
+        assert!(!bag.improved_by(fabled) && !bag.improved_by(Item::IronSword));
+    }
+
+    #[test]
+    fn the_best_of_several_things_stands_out() {
+        let mut bag = Inventory::default();
+        bag.add(Item::Dagger, 2);
+        bag.add(Item::IronHelm, 1);
+        bag.add(Item::Bread, 1);
+        // Nothing to compare them with.
+        assert!(!bag.iter().any(|(item, _)| bag.best_of_kind(item)));
+        for item in [Item::IronSword, Item::Bow, Item::Gambeson, Item::MailHauberk] {
+            bag.add(item, 1);
+        }
+        let best: Vec<_> = bag.iter().map(|t| t.0).filter(|&item| bag.best_of_kind(item)).collect();
+        assert_eq!(best.len(), 2, "{best:?}");
+        assert!(best.contains(&Item::IronSword) && best.contains(&Item::MailHauberk));
+    }
+
+    #[test]
     fn losing_the_last_weapon_unequips_it() {
         let mut bag = Inventory::default();
         bag.add(Item::Club, 1);
@@ -671,17 +1355,19 @@ mod tests {
         let pickaxe = RECIPES.iter().find(|r| r.makes == Item::StonePickaxe).unwrap();
         let mut bag = Inventory::default();
         bag.add(Item::Wood, 2);
-        assert!(!bag.make(pickaxe));
+        assert!(!bag.spend(pickaxe));
         assert_eq!(bag.count(Item::Wood), 2);
         bag.add(Item::Stone, 4);
-        assert!(bag.make(pickaxe));
-        assert_eq!([Item::Wood, Item::Stone, Item::StonePickaxe].map(|i| bag.count(i)), [0, 1, 1]);
+        assert!(bag.spend(pickaxe));
+        assert_eq!([Item::Wood, Item::Stone].map(|i| bag.count(i)), [0, 1]);
     }
 
     /// Everything must be reachable starting from what can be gathered.
     #[test]
     fn every_recipe_can_be_made_from_raw_materials() {
         let mut have = vec![Item::Wood, Item::Stone, Item::Herb, Item::Mushroom, Item::IronOre];
+        have.extend([Item::Berries, Item::Flower, Item::RawMeat, Item::Pelt(Species::Deer)]);
+        have.extend(Crop::ALL.map(Item::Produce));
         for _ in 0..RECIPES.len() {
             for r in RECIPES {
                 if r.needs.iter().all(|(item, _)| have.contains(item)) {

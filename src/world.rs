@@ -4,15 +4,18 @@
 use crate::{
     Layer, Life, Screen,
     buildings::Buildings,
+    comfort::Fireplace,
     interact::{Choppable, Loot, Mineable, Pickup},
     items::{Item, ItemModels, Station},
-    magic::Spell,
+    magic::{School, Spell},
     meshes::{self, MeshBuilder, TreeKind},
     story::Story,
     terrain::{
-        self, CAMP, CITY, FORSAKEN, INNS, MILLS, RUIN, Rng, START, TALL, VILLAGE, WIDE, on_ground,
+        self, CAMP, CITY, CORNER, FORSAKEN, INNS, ISLE, MILLS, RUIN, Rng, START, TALL, VILLAGE,
+        WIDE, on_ground,
     },
     textures::{self, GroundMaterial, Materials, WaterMaterial},
+    unique::{Grade, treasure},
 };
 use avian3d::{math::*, prelude::*};
 use bevy::{
@@ -117,7 +120,8 @@ fn create_assets(
     commands.insert_resource(materials);
 }
 
-fn clear_life(mut commands: Commands, life: Query<Entity, With<Life>>) {
+fn clear_life(mut commands: Commands, life: Query<Entity, With<Life>>, mut meadow: ResMut<Meadow>) {
+    meadow.recover();
     for entity in &life {
         commands.entity(entity).try_despawn();
     }
@@ -138,7 +142,7 @@ fn spawn_sky(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>
         CascadeShadowConfigBuilder {
             num_cascades: 2,
             first_cascade_far_bound: 14.0,
-            maximum_distance: 75.0,
+            maximum_distance: 60.0,
             ..default()
         }
         .build(),
@@ -152,7 +156,7 @@ fn spawn_ground(
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let row = WIDE as u32 + 1;
-    let spot = |i: usize, j: usize| (i as f32 - WIDE as f32 / 2.0, j as f32 - TALL as f32 / 2.0);
+    let spot = |i: usize, j: usize| (i as f32 + CORNER.x, j as f32 + CORNER.y);
     let quads = |cols: u32, rows: u32, row: u32| {
         (0..rows).flat_map(move |j| {
             (0..cols).flat_map(move |i| {
@@ -213,11 +217,16 @@ fn spawn_sea(mut commands: Commands, materials: Res<Materials>, mut meshes: ResM
 fn spawn_trees(mut commands: Commands, materials: Res<Materials>, models: Res<Models>) {
     const SPACING: f32 = 5.4;
     let mut rng = Rng::new(7);
-    let (wide, tall) = (WIDE as f32, TALL as f32);
-    for i in 0..(wide / SPACING) as i32 {
-        for j in 0..(tall / SPACING) as i32 {
-            let x = (i as f32 + rng.range(0.1, 0.9)) * SPACING - wide / 2.0;
-            let z = (j as f32 + rng.range(0.1, 0.9)) * SPACING - tall / 2.0;
+    let rows = (TALL as f32 / SPACING) as i32;
+    // The mainland first, and then the island.
+    let grid = |from: f32, to: f32| {
+        let cols = ((to - from) / SPACING) as i32;
+        (0..cols).flat_map(move |i| (0..rows).map(move |j| (from, i, j)))
+    };
+    {
+        for (from, i, j) in grid(-256.0, 256.0).chain(grid(CORNER.x, -300.0)) {
+            let x = (i as f32 + rng.range(0.1, 0.9)) * SPACING + from;
+            let z = (j as f32 + rng.range(0.1, 0.9)) * SPACING + CORNER.y;
             if rng.unit() > terrain::forest(x, z) {
                 continue;
             }
@@ -282,20 +291,23 @@ fn spawn_rocks(
 ) {
     let rng = &mut story.rng;
     let mut placed = 0;
-    while placed < 170 {
+    while placed < 205 {
         // The first few are ore, one of them always close to the start.
         let ore = placed < 40;
         let p = if placed == 0 {
             START + Vec2::new(rng.range(-20.0, 20.0), rng.range(-20.0, 20.0))
-        } else {
+        } else if placed < 170 {
             Vec2::new(rng.range(-200.0, 236.0), rng.range(-108.0, 108.0))
+        } else {
+            ISLE.center + Vec2::new(rng.range(-68.0, 68.0), rng.range(-60.0, 60.0))
         };
         let (x, z) = (p.x, p.y);
         let near = p.distance(START) < 7.0;
         let built = terrain::built(x, z) > 0.3 || terrain::height(x, z) < 0.4;
         // Rock shows through more on the slopes.
         let hilly = placed == 0 || rng.unit() < 0.25 + (1.0 - terrain::normal(x, z).y) * 6.0;
-        if near || built || !hilly || terrain::trodden(x, z) > 0.1 {
+        let wrecked = p.distance(wreck().translation.xz()) < 8.0;
+        if near || built || wrecked || !hilly || terrain::trodden(x, z) > 0.1 {
             continue;
         }
         placed += 1;
@@ -317,18 +329,19 @@ fn spawn_rocks(
     }
 }
 
-/// Puts an item in the world, ready to be picked up.
+/// Puts some of an item in the world, ready to be picked up.
 pub fn spawn_item(
     commands: &mut Commands,
     models: &ItemModels,
     item: Item,
+    count: u32,
     at: Transform,
 ) -> Entity {
     commands
         .spawn((
             Life,
             Name::new(item.name()),
-            Pickup(item),
+            Pickup(item, count),
             models.get(item),
             at,
             // Larger than it looks, so that small things are easy to aim at.
@@ -344,55 +357,110 @@ pub enum Owned {
     Smith,
     Church,
     Household,
+    /// The people of a place in the woods, by their group.
+    Place(u32),
 }
 
 fn scatter_items(mut commands: Commands, models: Res<ItemModels>, mut story: ResMut<Story>) {
     let rng = &mut story.rng;
-    let mut scatter = |item: Item, count: usize, fits: &dyn Fn(f32, f32) -> bool| {
-        let mut left = count;
-        while left > 0 {
-            let (x, z) = (rng.range(-195.0, 236.0), rng.range(-105.0, 105.0));
-            if terrain::built(x, z) > 0.5 || terrain::height(x, z) < 0.5 || !fits(x, z) {
-                continue;
+    let mainland = [Vec2::new(-195.0, -105.0), Vec2::new(236.0, 105.0)];
+    let island = [ISLE.center - 68.0, ISLE.center + 68.0];
+    let mut scatter =
+        |[low, high]: [Vec2; 2], item: Item, count: usize, fits: &dyn Fn(f32, f32) -> bool| {
+            let mut left = count;
+            while left > 0 {
+                let (x, z) = (rng.range(low.x, high.x), rng.range(low.y, high.y));
+                if terrain::built(x, z) > 0.5 || terrain::height(x, z) < 0.5 || !fits(x, z) {
+                    continue;
+                }
+                left -= 1;
+                // They grow in small groups.
+                for _ in 0..1 + rng.index(3) {
+                    let at = on_ground(x + rng.range(-1.2, 1.2), z + rng.range(-1.2, 1.2));
+                    let turn = Quat::from_rotation_y(rng.range(0.0, TAU));
+                    let scale = Vec3::splat(rng.range(0.9, 1.4));
+                    spawn_item(
+                        &mut commands,
+                        &models,
+                        item,
+                        1,
+                        Transform { translation: at, rotation: turn, scale },
+                    );
+                }
             }
-            left -= 1;
-            // They grow in small groups.
-            for _ in 0..1 + rng.index(3) {
-                let at = on_ground(x + rng.range(-1.2, 1.2), z + rng.range(-1.2, 1.2));
-                let turn = Quat::from_rotation_y(rng.range(0.0, TAU));
-                let scale = Vec3::splat(rng.range(0.9, 1.4));
-                spawn_item(
-                    &mut commands,
-                    &models,
-                    item,
-                    Transform { translation: at, rotation: turn, scale },
-                );
-            }
-        }
-    };
+        };
     let wooded = |x: f32, z: f32| terrain::forest(x, z) > 0.4;
     let green = |x: f32, z: f32| terrain::autumn(x, z) < 0.5 && terrain::withered(x, z) < 0.3;
-    scatter(Item::Mushroom, 75, &|x, z| wooded(x, z) && !green(x, z));
-    scatter(Item::Berries, 50, &|x, z| wooded(x, z) && green(x, z));
-    scatter(Item::Herb, 80, &green);
-    scatter(Item::Flower, 90, &|x, z| !wooded(x, z) && green(x, z));
-    scatter(Item::Stone, 110, &|_, _| true);
+    scatter(mainland, Item::Mushroom, 75, &|x, z| wooded(x, z) && !green(x, z));
+    scatter(mainland, Item::Berries, 50, &|x, z| wooded(x, z) && green(x, z));
+    scatter(mainland, Item::Herb, 80, &green);
+    scatter(mainland, Item::Flower, 90, &|x, z| !wooded(x, z) && green(x, z));
+    scatter(mainland, Item::Stone, 110, &|_, _| true);
     // Fallen branches, for a first club or axe.
-    scatter(Item::Wood, 60, &|x, z| terrain::forest(x, z) > 0.25);
+    scatter(mainland, Item::Wood, 60, &|x, z| terrain::forest(x, z) > 0.25);
+    // Driftwood, and what grows on the island.
+    scatter(island, Item::Wood, 16, &|x, z| terrain::sandy(x, z) > 0.5);
+    scatter(island, Item::Stone, 14, &|_, _| true);
+    scatter(island, Item::Herb, 16, &green);
+    scatter(island, Item::Berries, 9, &|x, z| terrain::sandy(x, z) < 0.2);
+    scatter(island, Item::Mushroom, 8, &|x, z| terrain::withered(x, z) > 0.3);
 }
 
 /// The grass around the camera. There is too much to have all of it at once,
 /// so it is grown as it comes into view, and forgotten afterwards.
 #[derive(Resource, Default)]
-struct Meadow(HashMap<IVec2, Patch>);
+pub struct Meadow {
+    patches: HashMap<IVec2, Patch>,
+    /// Round places where somebody has cleared the ground.
+    bare: Vec<(Vec2, f32)>,
+}
 
-enum Patch {
-    Growing(Task<Option<Mesh>>),
-    Grown(Option<Entity>),
+#[derive(Default)]
+struct Patch {
+    growing: Option<Task<Option<Mesh>>>,
+    grown: Option<Entity>,
+}
+
+impl Meadow {
+    /// Takes the grass away around a point, for good.
+    pub fn mow(&mut self, at: Vec2, radius: f32) {
+        self.bare.push((at, radius));
+        let low = ((at - radius) / PATCH).floor().as_ivec2();
+        let high = ((at + radius) / PATCH).floor().as_ivec2();
+        for x in low.x..=high.x {
+            for z in low.y..=high.y {
+                self.sow(IVec2::new(x, z));
+            }
+        }
+    }
+
+    /// Everything is overgrown again.
+    fn recover(&mut self) {
+        if self.bare.is_empty() {
+            return;
+        }
+        self.bare.clear();
+        let cells: Vec<IVec2> = self.patches.keys().copied().collect();
+        cells.into_iter().for_each(|cell| self.sow(cell));
+    }
+
+    /// Grows a square anew, if it is there. The old grass stays until then.
+    fn sow(&mut self, cell: IVec2) {
+        if let Some(patch) = self.patches.get_mut(&cell) {
+            patch.growing = Some(sprout(cell, &self.bare));
+        }
+    }
+}
+
+fn sprout(cell: IVec2, bare: &[(Vec2, f32)]) -> Task<Option<Mesh>> {
+    let middle = (cell.as_vec2() + 0.5) * PATCH;
+    let near = |b: &&(Vec2, f32)| b.0.distance(middle) < b.1 + PATCH;
+    let bare: Vec<(Vec2, f32)> = bare.iter().filter(near).copied().collect();
+    AsyncComputeTaskPool::get().spawn(async move { grass(cell, &bare) })
 }
 
 const PATCH: f32 = 12.0;
-const GRASS_REACH: f32 = 62.0;
+const GRASS_REACH: f32 = 46.0;
 
 fn grow_grass(
     mut commands: Commands,
@@ -408,24 +476,29 @@ fn grow_grass(
     for x in -reach..=reach {
         for z in -reach..=reach {
             let cell = here + IVec2::new(x, z);
-            if center(cell).distance(eye) < GRASS_REACH + PATCH && !meadow.0.contains_key(&cell) {
-                let task = AsyncComputeTaskPool::get().spawn(async move { grass(cell) });
-                meadow.0.insert(cell, Patch::Growing(task));
+            let near = center(cell).distance(eye) < GRASS_REACH + PATCH;
+            if near && !meadow.patches.contains_key(&cell) {
+                let growing = Some(sprout(cell, &meadow.bare));
+                meadow.patches.insert(cell, Patch { growing, grown: None });
             }
         }
     }
-    meadow.0.retain(|&cell, patch| {
+    meadow.patches.retain(|&cell, patch| {
         let p = center(cell);
         if p.distance(eye) > GRASS_REACH + PATCH * 3.0 {
-            if let Patch::Grown(Some(entity)) = patch {
-                commands.entity(*entity).despawn();
+            if let Some(entity) = patch.grown {
+                commands.entity(entity).despawn();
             }
             return false;
         }
-        if let Patch::Growing(task) = patch
+        if let Some(task) = &mut patch.growing
             && let Some(mesh) = block_on(poll_once(task))
         {
-            *patch = Patch::Grown(mesh.map(|mesh| {
+            patch.growing = None;
+            if let Some(old) = patch.grown.take() {
+                commands.entity(old).despawn();
+            }
+            patch.grown = mesh.map(|mesh| {
                 commands
                     .spawn((
                         Name::new("Grass"),
@@ -435,19 +508,19 @@ fn grow_grass(
                         NotShadowCaster,
                         VisibilityRange {
                             start_margin: 0.0..0.0,
-                            end_margin: 48.0..GRASS_REACH,
+                            end_margin: 32.0..GRASS_REACH,
                             use_aabb: false,
                         },
                     ))
                     .id()
-            }));
+            });
         }
         true
     });
 }
 
 /// One square of grass, always the same for the same place.
-fn grass(cell: IVec2) -> Option<Mesh> {
+fn grass(cell: IVec2, bare: &[(Vec2, f32)]) -> Option<Mesh> {
     let mut rng = Rng::new(((cell.x as u64) << 32) ^ (cell.y as u32 as u64) ^ 0x6A55);
     let corner = cell.as_vec2() * PATCH;
     let middle = on_ground(corner.x + PATCH / 2.0, corner.y + PATCH / 2.0);
@@ -458,6 +531,7 @@ fn grass(cell: IVec2) -> Option<Mesh> {
         if rng.unit() > grassy || indoors(x, z) {
             continue;
         }
+        let cleared = bare.iter().any(|(at, r)| at.distance(Vec2::new(x, z)) < *r);
         let normal = terrain::normal(x, z);
         let base = on_ground(x, z) - middle - Vec3::Y * 0.03;
         let color = terrain::grass_color(x, z);
@@ -471,6 +545,9 @@ fn grass(cell: IVec2) -> Option<Mesh> {
             // Some blades have dried out.
             let dry = if rng.unit() < 0.2 { Vec3::new(1.5, 1.1, 0.8) } else { Vec3::ONE };
             let bright = rng.range(0.9, 1.6);
+            if cleared {
+                continue;
+            }
             let a = mesh.vertex(root - side, normal, color * 0.55, Vec2::ZERO);
             let b = mesh.vertex(root + side, normal, color * 0.55, Vec2::ZERO);
             let c = mesh.vertex(tip, normal, color * dry * bright, Vec2::ZERO);
@@ -537,6 +614,28 @@ pub fn gatehouse() -> Transform {
     facing(CITY.center - Vec2::new(43.0, 0.0), Vec2::NEG_X)
 }
 
+pub fn village_stall() -> Transform {
+    in_village(Vec2::new(9.0, -6.0), Vec2::new(-0.2, 1.0))
+}
+
+/// The landing stage, with its far end over the water.
+pub fn jetty() -> Transform {
+    let mut at = facing(terrain::shore(Vec2::new(-180.0, 14.0), Vec2::NEG_X), Vec2::NEG_X);
+    at.translation.y = 0.35;
+    at
+}
+
+/// What is left of a ship, on the northern beach of the island.
+pub fn wreck() -> Transform {
+    let way = Vec2::new(0.62, -0.78);
+    let at = terrain::shore(ISLE.center, way) - way * 2.5;
+    let lean = Quat::from_rotation_z(-0.10) * Quat::from_rotation_x(0.05);
+    let mut at = facing(at, Vec2::new(0.9, 0.5));
+    at.rotation *= lean;
+    at.translation.y -= 0.12;
+    at
+}
+
 /// Where merchants sell in the city.
 pub fn city_stalls() -> [Transform; 4] {
     [
@@ -574,7 +673,7 @@ fn town() -> impl Iterator<Item = (&'static str, Vec2, Vec2)> {
 }
 
 /// Whether a point is under a roof, where no grass grows.
-fn indoors(x: f32, z: f32) -> bool {
+pub fn indoors(x: f32, z: f32) -> bool {
     let p = Vec3::new(x, 0.0, z);
     let under = |home: Transform, wide: f32, deep: f32| {
         let q = home.rotation.inverse() * (p - home.translation.with_y(0.0));
@@ -603,21 +702,21 @@ pub fn ruin_inside(x: f32, z: f32) -> Vec3 {
     ruin() * Vec3::new(x, 0.0, z)
 }
 
-fn fire(
+/// `fuel` is how many seconds it burns. It is hidden while there is none.
+pub fn fire(
     commands: &mut Commands,
     models: &Models,
     materials: &Materials,
     at: Vec3,
     scale: f32,
     station: Station,
-) {
-    commands.spawn((
-        Name::new("Fire"),
-        Workplace(station),
+    fuel: f32,
+) -> Entity {
+    let flames = (
         Flicker(at.x),
         Mesh3d(models.flames.clone()),
         MeshMaterial3d(materials.fire.clone()),
-        Transform::from_translation(at).with_scale(Vec3::splat(scale)),
+        Transform::from_scale(Vec3::splat(scale)),
         NotShadowCaster,
         children![(
             PointLight {
@@ -628,7 +727,19 @@ fn fire(
             },
             Transform::from_xyz(0.0, 0.7, 0.0),
         )],
-    ));
+    );
+    commands
+        .spawn((
+            Name::new("Fire"),
+            Workplace(station),
+            Fireplace { fuel },
+            Transform::from_translation(at),
+            Visibility::default(),
+            Collider::sphere(0.42),
+            CollisionLayers::new(Layer::Item, LayerMask::NONE),
+            children![flames],
+        ))
+        .id()
 }
 
 fn flicker(
@@ -674,19 +785,25 @@ impl Builder<'_, '_, '_> {
         self.buildings.put(&mut self.commands, self.materials, model, title, at)
     }
 
-    fn fire(&mut self, at: Vec3, scale: f32, station: Station) {
-        fire(&mut self.commands, self.models, self.materials, at, scale, station);
+    fn fire(&mut self, at: Vec3, scale: f32, station: Station, fuel: f32) {
+        fire(&mut self.commands, self.models, self.materials, at, scale, station, fuel);
     }
 
     /// A fire at one of a building's marked places.
     fn hearth(&mut self, model: &str, spot: &str, at: Transform, scale: f32, station: Station) {
         let at = self.buildings.spot(model, spot, at).translation;
-        self.fire(at, scale, station);
+        self.fire(at, scale, station, f32::INFINITY);
+    }
+
+    /// One that has to be lit, unless someone was here before.
+    fn cold_hearth(&mut self, model: &str, at: Transform) {
+        let at = self.buildings.spot(model, "hearth", at).translation;
+        self.fire(at, 0.55, Station::Fire, 0.0);
     }
 
     fn campfire(&mut self, at: Vec3) {
         self.put("fire_pit", "Fire Pit", Transform::from_translation(at));
-        self.fire(at + Vec3::Y * 0.08, 1.0, Station::Fire);
+        self.fire(at + Vec3::Y * 0.08, 1.0, Station::Fire, f32::INFINITY);
     }
 }
 
@@ -702,14 +819,14 @@ fn build_village(
     for i in 0..COTTAGES.len() {
         let (model, at) = cottage(i);
         b.put(model, if i == 0 { "Elder's House" } else { "Cottage" }, at);
-        b.hearth(model, "hearth", at, 0.55, Station::Fire);
+        b.cold_hearth(model, at);
     }
     b.put("church", "Church", church());
     b.put("smithy", "Smithy", smithy());
     b.hearth("smithy", "forge", smithy(), 0.7, Station::Forge);
     b.put("well", "Well", in_village(Vec2::new(2.0, -7.0), Vec2::new(0.4, 1.0)));
     b.put("shrine", "Stone Cross", in_village(Vec2::new(-10.0, -7.0), Vec2::Y));
-    b.put("stall", "Stall", in_village(Vec2::new(9.0, -6.0), Vec2::new(-0.2, 1.0)));
+    b.put("stall", "Stall", village_stall());
     b.put("cart", "Cart", in_village(Vec2::new(-14.5, 5.5), Vec2::new(0.7, 1.0)));
     b.put("cart", "Cart", in_village(Vec2::new(17.0, -3.5), Vec2::new(1.0, 0.2)));
     b.campfire(in_village(COMMONS, north).translation);
@@ -752,14 +869,8 @@ fn build_village(
     b.put("signpost", "Signpost", facing(Vec2::new(-131.0, 7.5), Vec2::new(-0.3, 1.0)));
 
     // The landing stage, and boats drawn up on the beach.
-    let shore = |z: f32| {
-        let steps = (0..160).map(|i| -180.0 - i as f32 * 0.25);
-        steps.into_iter().find(|&x| terrain::height(x, z) < 0.25).unwrap_or(-205.0)
-    };
-    let x = shore(14.0);
-    let mut jetty = facing(Vec2::new(x, 14.0), Vec2::NEG_X);
-    jetty.translation.y = 0.35;
-    b.put("jetty", "Jetty", jetty);
+    let shore = |z: f32| terrain::shore(Vec2::new(-180.0, z), Vec2::NEG_X).x;
+    b.put("jetty", "Jetty", jetty());
     for (z, turn, roll) in [(22.0f32, 0.3f32, 0.24), (27.5, -0.2, -0.2), (-3.0, 0.15, 0.26)] {
         let mut boat = facing(Vec2::new(shore(z) + 3.2, z), Vec2::new(-1.0, turn));
         boat.rotation *= Quat::from_rotation_x(0.08) * Quat::from_rotation_z(roll);
@@ -812,6 +923,7 @@ fn build_road(
         b.commands.entity(sails).insert(Sails);
 
         b.put("abandoned", "Forsaken House", forsaken(i));
+        b.cold_hearth("abandoned", forsaken(i));
     }
     b.put("shrine", "Stone Cross", facing(Vec2::new(-38.0, -13.5), Vec2::Y));
     b.put("signpost", "Signpost", facing(Vec2::new(-88.0, 7.0), Vec2::new(0.4, 1.0)));
@@ -827,6 +939,12 @@ fn build_outposts(
     let mut b = Builder { commands, buildings: &buildings, models: &models, materials: &materials };
     b.put("ruin", "Old Chapel", ruin());
     b.campfire(buildings.spot("ruin", "fire", ruin()).translation);
+
+    b.put("wreck", "Wreck", wreck());
+    for (x, z, model) in [(3.4, -2.2, "barrel"), (-3.6, 1.4, "crate"), (4.3, 3.1, "barrel")] {
+        let at = wreck() * Vec3::new(x, 0.0, z);
+        b.put(model, "Flotsam", facing(at.xz(), Vec2::new(z, x)));
+    }
 
     let camp = camp();
     b.campfire(camp.translation);
@@ -942,7 +1060,7 @@ fn stock_places(
         "smithy",
         "table",
         smithy(),
-        &[Item::IronIngot, Item::Mug, Item::IronOre],
+        &[Item::IronIngot, Item::Arrow, Item::IronOre],
         Some(Owned::Smith),
     );
     // Arms on the smith's rack and stand, and books in the church.
@@ -955,23 +1073,28 @@ fn stock_places(
         ));
     };
     let lean = Quat::from_rotation_x(-0.12);
-    for (i, item) in [Item::IronSword, Item::Dagger, Item::Axe].into_iter().enumerate() {
-        let along = Vec3::new(0.0, 0.0, i as f32 * 0.3 - 0.3);
+    for (i, item) in [Item::IronSword, Item::Spear, Item::Bow, Item::Axe].into_iter().enumerate() {
+        let along = Vec3::new(0.0, 0.0, i as f32 * 0.24 - 0.36);
+        let lift = if matches!(item, Item::Spear | Item::Bow) { 0.02 } else { 0.0 };
+        let along = along + Vec3::Y * lift;
         set(item, "smithy", "rack", smithy(), along, lean, Owned::Smith);
     }
     let flat = Quat::IDENTITY;
     set(Item::Gambeson, "smithy", "armour", smithy(), Vec3::NEG_Y * 0.36, flat, Owned::Smith);
     let aside = Vec3::new(0.0, 0.42, 0.0);
     set(Item::IronHelm, "smithy", "armour", smithy(), aside, flat, Owned::Smith);
-    let (fire, mend, gust) = (Spell::Fire, Spell::Mend, Spell::Gust);
-    set(Item::Book(fire), "church", "lectern", church(), Vec3::ZERO, flat, Owned::Church);
-    for (spell, x) in [(mend, -0.45), (gust, 0.45)] {
+    let [fire, poison, holy] =
+        School::THROWN.map(|school| Spell::roll(rng, Some(school), Grade::Worn));
+    // The one that everybody comes for.
+    set(Item::Book(story.heal), "church", "lectern", church(), Vec3::ZERO, flat, Owned::Church);
+    for (spell, x) in [(poison, -0.6), (fire, 0.0), (holy, 0.6)] {
         let turn = Quat::from_rotation_y(x * 0.6);
         let at = Vec3::new(x, 0.0, 0.05);
         set(Item::Book(spell), "church", "altar", church(), at, turn, Owned::Church);
     }
     for (item, at, owner) in items {
-        let item = spawn_item(&mut commands, &models, item, at);
+        let count = if item == Item::Arrow { 12 } else { 1 };
+        let item = spawn_item(&mut commands, &models, item, count, at);
         if let Some(owner) = owner {
             commands.entity(item).insert(owner);
         }
@@ -981,12 +1104,14 @@ fn stock_places(
     let relic = story.relic;
     let gold = 40 + story.rng.index(50) as u32;
     let old = [(Item::Dagger, 1), (Item::IronIngot, 2), (Item::Bandage, 3)][story.rng.index(3)];
+    let best = treasure(&mut story.rng, 0.9);
+    let some = treasure(&mut story.rng, 0.4);
     let camp_chest =
         camp() * Transform::from_xyz(1.9, 0.0, -4.6).with_rotation(Quat::from_rotation_y(-0.3));
     let old_chest = buildings.spot("ruin", "chest", ruin());
     let chests = [
-        ("Bandits' Chest", camp_chest, vec![(relic, 1), (Item::Coin, gold)]),
-        ("Old Chest", old_chest, vec![old, (Item::Coin, 12)]),
+        ("Bandits' Chest", camp_chest, [vec![(relic, 1), (Item::Coin, gold)], best].concat()),
+        ("Old Chest", old_chest, [vec![old], some].concat()),
     ];
     for (name, at, things) in chests {
         let chest = buildings.put(&mut commands, &materials, "chest", name, at);

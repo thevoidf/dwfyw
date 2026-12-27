@@ -5,38 +5,54 @@
 
 use crate::{
     Layer, Life, Screen,
-    items::{Inventory, Item, ItemModels},
+    boat::Boat,
+    brew::Buffs,
+    comfort::{Fireplace, Use},
+    craft::{Plot, Till, Trade, Trades},
+    items::{Inventory, Item, ItemModels, Style},
     meshes::{LOG_LENGTH, LOG_RADIUS, TreeKind},
-    npc::{Npc, Side},
+    npc::{Npc, Role, Side},
     people::{BodySystems, Character, Held, Strike},
-    player::{Controls, Notices, Player, PlayerSystems},
+    player::{Controls, Notices, Panel, Player, PlayerSystems},
     story::Story,
     terrain::{self, Rng},
     textures::Materials,
+    unique::Power,
     world::{Models, Owned},
 };
 use avian3d::{math::*, prelude::*};
-use bevy::prelude::*;
+use bevy::{platform::collections::HashMap, prelude::*};
 use std::f32::consts::FRAC_PI_2;
 
 /// How far the player can reach from their eyes, in metres.
 const REACH: f32 = 3.0;
-const MELEE_REACH: f32 = 2.4;
+/// The light of things that are better than one's own. 1 is as bright as the
+/// screen gets.
+const GLOW: LinearRgba = LinearRgba::rgb(0.005, 0.10, 0.015);
+/// How near things have to be to light up.
+const NOTICED: f32 = 12.0;
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Target>()
+        .init_resource::<Ailments>()
+        .init_resource::<Looting>()
         .add_message::<Hurt>()
+        .add_message::<Afflict>()
         .add_message::<Died>()
         .add_message::<Burst>()
         .add_systems(
             Update,
-            (find_target, land_strikes, apply_damage, pick_up)
+            (find_target, land_strikes, suffer, apply_damage, pick_up)
                 .chain()
                 .after(PlayerSystems)
                 .after(BodySystems)
                 .in_set(InteractSystems)
                 .run_if(in_state(Screen::Playing)),
         )
+        .add_systems(OnEnter(Screen::Playing), |mut ailments: ResMut<Ailments>| {
+            ailments.0.clear();
+        })
+        .add_systems(Update, light_up.after(InteractSystems).run_if(in_state(Screen::Playing)))
         .add_systems(Update, (shake, fall, spray, fly).after(InteractSystems));
 }
 
@@ -63,11 +79,100 @@ impl Health {
     }
 }
 
+/// What does the hurting. The dead mind some things more than others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Harm {
+    Blow,
+    Fire,
+    Poison,
+    Holy,
+}
+
 #[derive(Message, Clone, Copy)]
 pub struct Hurt {
     pub target: Entity,
     pub by: Entity,
     pub amount: f32,
+    pub kind: Harm,
+    /// How hard it throws them back.
+    pub push: f32,
+    /// What the weapon does besides.
+    pub power: Option<Power>,
+    /// It comes from an older wound, not from a new attack.
+    pub lingering: bool,
+}
+
+impl Hurt {
+    pub fn new(target: Entity, by: Entity, amount: f32) -> Self {
+        Self { target, by, amount, kind: Harm::Blow, push: 3.0, power: None, lingering: false }
+    }
+}
+
+/// Starts something that goes on hurting for a while.
+#[derive(Message, Clone, Copy)]
+pub struct Afflict {
+    pub target: Entity,
+    pub by: Entity,
+    pub kind: Harm,
+    pub per_second: f32,
+    pub seconds: f32,
+}
+
+/// Everyone who is burning, bleeding or poisoned.
+#[derive(Resource, Default)]
+pub struct Ailments(Vec<Afflict>);
+
+impl Ailments {
+    pub fn of(&self, who: Entity) -> impl Iterator<Item = Harm> + '_ {
+        self.0.iter().filter(move |a| a.target == who).map(|a| a.kind)
+    }
+
+    pub fn cure(&mut self, who: Entity) {
+        self.0.retain(|a| a.target != who);
+    }
+}
+
+const TICK: f32 = 0.5;
+
+fn suffer(
+    mut ailments: ResMut<Ailments>,
+    mut new: MessageReader<Afflict>,
+    mut hurt: MessageWriter<Hurt>,
+    mut bursts: MessageWriter<Burst>,
+    people: Query<(&Character, &Transform)>,
+    time: Res<Time>,
+    mut wait: Local<f32>,
+) {
+    for &a in new.read() {
+        // The same thing twice doesn't hurt twice as much, only longer.
+        match ailments.0.iter_mut().find(|b| b.target == a.target && b.kind == a.kind) {
+            Some(b) => *b = Afflict { per_second: a.per_second.max(b.per_second), ..a },
+            None => ailments.0.push(a),
+        }
+    }
+    *wait -= time.delta_secs();
+    if *wait > 0.0 {
+        return;
+    }
+    *wait = TICK;
+    ailments.0.retain_mut(|a| {
+        let Some((_, at)) = people.get(a.target).ok().filter(|p| !p.0.dead) else { return false };
+        a.seconds -= TICK;
+        hurt.write(Hurt {
+            kind: a.kind,
+            push: 0.0,
+            lingering: true,
+            ..Hurt::new(a.target, a.by, a.per_second * TICK)
+        });
+        let color = match a.kind {
+            Harm::Fire => Vec3::new(1.0, 0.32, 0.05),
+            Harm::Poison => Vec3::new(0.12, 0.30, 0.05),
+            Harm::Holy => Vec3::new(1.0, 0.86, 0.5),
+            Harm::Blow => BLOOD,
+        };
+        bursts.write(Burst { at: at.translation, away: Vec3::Y * 0.6, color, count: 4 });
+        a.seconds > 0.0
+    });
 }
 
 #[derive(Message, Clone, Copy)]
@@ -120,8 +225,50 @@ impl Mineable {
     }
 }
 
+/// Something to be taken, and how many of it.
 #[derive(Component)]
-pub struct Pickup(pub Item);
+pub struct Pickup(pub Item, pub u32);
+
+/// Lit up green, for being better than what the player has.
+#[derive(Component)]
+pub struct Lit;
+
+/// Lights up the weapons and armour lying about that are worth having.
+fn light_up(
+    mut commands: Commands,
+    bag: Res<Inventory>,
+    player: Single<&Transform, With<Player>>,
+    mut things: Query<(
+        Entity,
+        &Pickup,
+        &GlobalTransform,
+        &mut MeshMaterial3d<StandardMaterial>,
+        Has<Lit>,
+    )>,
+    models: Res<ItemModels>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut glowing: Local<HashMap<AssetId<StandardMaterial>, Handle<StandardMaterial>>>,
+) {
+    for (entity, &Pickup(item, _), at, mut material, lit) in &mut things {
+        let near = at.translation().distance(player.translation) < NOTICED;
+        let wanted = near && bag.improved_by(item);
+        if wanted == lit {
+            continue;
+        }
+        let plain = models.get(item).1;
+        if wanted {
+            let glow = glowing.entry(plain.id()).or_insert_with(|| {
+                let look = materials.get(&plain.0).cloned().unwrap_or_default();
+                materials.add(StandardMaterial { emissive: GLOW, ..look })
+            });
+            material.0 = glow.clone();
+            commands.entity(entity).insert(Lit);
+        } else {
+            *material = plain;
+            commands.entity(entity).remove::<Lit>();
+        }
+    }
+}
 
 /// A container or body that can be searched.
 #[derive(Component)]
@@ -152,8 +299,19 @@ fn find_target(
     space: SpatialQuery,
     interactive: Query<
         (),
-        Or<(With<Choppable>, With<Mineable>, With<Pickup>, With<Loot>, With<Npc>)>,
+        Or<(
+            With<Choppable>,
+            With<Mineable>,
+            With<Pickup>,
+            With<Loot>,
+            With<Npc>,
+            With<Use>,
+            With<Fireplace>,
+            With<Plot>,
+            With<Boat>,
+        )>,
     >,
+    boats: Query<(), With<Boat>>,
     mut target: ResMut<Target>,
 ) {
     let (entity, player, character, transform) = *player;
@@ -164,8 +322,10 @@ fn find_target(
     let start = camera.translation + forward * (eye - camera.translation).dot(*forward).max(0.0);
     let filter = SpatialQueryFilter::from_mask([Layer::World, Layer::Item, Layer::Person])
         .with_excluded_entities([entity]);
+    // Getting into a boat takes a jump, so it may be further away.
     target.0 = space
-        .cast_ray(start.real(), forward, REACH, true, &filter)
+        .cast_ray(start.real(), forward, REACH + 2.0, true, &filter)
+        .filter(|hit| hit.distance.f32() < REACH || boats.contains(hit.entity))
         .map(|hit| hit.entity)
         .filter(|&entity| interactive.contains(entity));
 }
@@ -184,18 +344,25 @@ fn land_strikes(
     items: Res<ItemModels>,
     materials: Res<Materials>,
     mut notices: ResMut<Notices>,
+    mut trades: ResMut<Trades>,
+    mut till: MessageWriter<Till>,
+    buffs: Res<Buffs>,
 ) {
     for &Strike(attacker) in strikes.read() {
         let Ok((_, from, character, held, is_player, npc)) = people.get(attacker) else { continue };
-        let weapon = held.0.and_then(Item::weapon).unwrap_or(crate::items::FISTS);
+        let claws = npc.and_then(|npc| npc.claws);
+        let weapon = claws.or(held.0.and_then(Item::weapon)).unwrap_or(crate::items::FISTS);
         let forward = character.forward();
         // Who is in front and close enough? Bystanders don't get hit by others' fights.
         let in_reach = |at: Vec3| {
             let d = at - from.translation;
-            d.length() < MELEE_REACH && d.with_y(0.0).normalize_or_zero().dot(forward) > 0.55
+            d.length() < weapon.reach && d.with_y(0.0).normalize_or_zero().dot(forward) > 0.55
         };
         let victim = if is_player {
-            let aimed = target.0.filter(|&t| people.get(t).is_ok_and(|p| !p.2.dead));
+            let aimed = target.0.filter(|&t| {
+                let near = |p: Vec3| p.distance(from.translation) < weapon.reach + 0.3;
+                people.get(t).is_ok_and(|p| !p.2.dead && near(p.1.translation))
+            });
             aimed.or_else(|| {
                 let busy = target.0.is_some_and(|t| trees.contains(t) || rocks.contains(t));
                 people
@@ -215,17 +382,39 @@ fn land_strikes(
             })
         };
         if let Some(victim) = victim {
-            let at = people.get(victim).unwrap().1.translation;
             // The player gets a bit of mercy.
-            let amount = weapon.damage * if is_player { 1.0 } else { 0.55 };
-            hurt.write(Hurt { target: victim, by: attacker, amount });
-            bursts.write(Burst { at: at + Vec3::Y * 0.35, away: forward, color: BLOOD, count: 9 });
+            let mut amount = weapon.damage * if is_player { buffs.might() } else { 0.55 };
+            let unaware =
+                people.get(victim).is_ok_and(|p| p.5.is_some_and(|npc| npc.foe.is_none()));
+            if is_player && unaware && held.0.is_some_and(|item| item.plain() == Item::Dagger) {
+                notices.push("They never saw it coming");
+                amount *= 2.5;
+            }
+            let blow = |who| Hurt {
+                push: weapon.push,
+                power: weapon.power,
+                ..Hurt::new(who, attacker, amount)
+            };
+            hurt.write(blow(victim));
+            if is_player && weapon.style == Style::TwoHanded {
+                // A long blade goes through everyone who is in the way.
+                let others = people.iter().filter(|p| {
+                    let foe = p.5.is_some_and(|npc| npc.foe == Some(attacker));
+                    foe && p.0 != victim && !p.2.dead && in_reach(p.1.translation)
+                });
+                hurt.write_batch(others.take(2).map(|p| blow(p.0)));
+            }
             continue;
         }
         if !is_player {
             continue;
         }
-        let Some(entity) = target.0 else { continue };
+        let Some(entity) = target.0 else {
+            if held.0 == Some(Item::Hoe) {
+                till.write(Till(from.translation + forward * 1.5));
+            }
+            continue;
+        };
 
         if let Ok((mut tree, transform, shaking)) = trees.get_mut(entity) {
             if weapon.chop == 0 {
@@ -237,11 +426,14 @@ fn land_strikes(
             let upright = shaking.map_or(transform.rotation, |s| s.rest);
             let at = transform.translation.with_y(from.translation.y + 0.3) - away * 0.35;
             bursts.write(Burst { at, away: -away, color: Vec3::new(0.45, 0.28, 0.14), count: 10 });
-            tree.work_left = tree.work_left.saturating_sub(weapon.chop);
+            tree.work_left = tree
+                .work_left
+                .saturating_sub(weapon.chop + trades.level(Trade::Woodcutting) as u32 / 2);
             if tree.work_left > 0 {
                 commands.entity(entity).insert(Shaking { rest: upright, axis, age: 0.0 });
                 continue;
             }
+            notices.0.extend(trades.practise(Trade::Woodcutting, 2.0).map(|text| (text, 0.0)));
             // It no longer blocks anything or can be hit once it starts to fall.
             commands.entity(entity).remove::<(Shaking, Collider, RigidBody)>().insert(Falling {
                 upright,
@@ -278,7 +470,10 @@ fn land_strikes(
                 continue;
             }
             commands.entity(entity).despawn();
-            for i in 0..rock.count {
+            // Those who know rock waste less of it.
+            let more = trades.level(Trade::Mining) as u32;
+            notices.0.extend(trades.practise(Trade::Mining, 2.0).map(|text| (text, 0.0)));
+            for i in 0..rock.count + more {
                 let out = Vec2::from_angle(i as f32 * 2.4) * (0.25 + 0.12 * i as f32);
                 let at = terrain::on_ground(
                     transform.translation.x + out.x,
@@ -288,6 +483,7 @@ fn land_strikes(
                     &mut commands,
                     &items,
                     rock.gives,
+                    1,
                     Transform::from_translation(at),
                 );
             }
@@ -299,22 +495,77 @@ fn apply_damage(
     mut commands: Commands,
     mut hurt: MessageReader<Hurt>,
     mut died: MessageWriter<Died>,
-    mut people: Query<(&mut Health, &mut Character, &mut LinearVelocity, &Transform, Has<Player>)>,
+    mut afflict: MessageWriter<Afflict>,
+    mut bursts: MessageWriter<Burst>,
+    mut people: Query<(
+        &mut Health,
+        &mut Character,
+        &mut LinearVelocity,
+        &Transform,
+        Has<Player>,
+        Option<&Npc>,
+    )>,
     bag: Res<Inventory>,
+    buffs: Res<Buffs>,
 ) {
-    for &Hurt { target, by, amount } in hurt.read() {
+    let mut all: Vec<Hurt> = hurt.read().copied().collect();
+    let mut next = 0;
+    while next < all.len() {
+        let Hurt { target, by, amount, kind, push, power, lingering } = all[next];
+        next += 1;
         let from = people.get(by).map(|p| p.3.translation).ok();
-        let Ok((mut health, mut character, mut velocity, at, is_player)) = people.get_mut(target)
+        let Ok((mut health, mut character, mut velocity, at, is_player, npc)) =
+            people.get_mut(target)
         else {
             continue;
         };
         if character.dead {
             continue;
         }
-        let taken = if is_player { bag.protection() } else { 0.0 };
-        health.now -= amount * (1.0 - taken);
+        // Armour is no use against poison that is in you already.
+        let taken = if is_player && !lingering {
+            1.0 - (1.0 - bag.protection()) * buffs.frailty()
+        } else {
+            0.0
+        };
+        let undead = npc.is_some_and(|npc| npc.side == Side::Undead);
+        let blessed = power == Some(Power::Blessed);
+        let weakness = match kind {
+            _ if !undead => 1.0,
+            Harm::Holy => 2.2,
+            Harm::Poison => 0.0,
+            Harm::Fire => 1.3,
+            Harm::Blow if blessed => 2.0,
+            Harm::Blow => 1.0,
+        };
+        let done = amount * (1.0 - taken) * weakness;
+        health.now -= done;
+        character.seated = false;
         if let Some(from) = from {
-            velocity.0 += (at.translation - from).with_y(0.0).normalize_or_zero() * 3.0;
+            let push = if power == Some(Power::Staggering) { push.max(9.0) } else { push };
+            velocity.0 += (at.translation - from).with_y(0.0).normalize_or_zero() * push;
+            if push > 8.0 {
+                character.grounded = false;
+                velocity.y = velocity.y.max(3.4);
+            }
+        }
+        if kind == Harm::Blow && !lingering {
+            let away = from.map_or(Vec3::Y, |from| (at.translation - from).normalize_or(Vec3::Y));
+            let color = match npc.map(|npc| npc.role) {
+                Some(Role::Skeleton) => Vec3::new(0.55, 0.49, 0.37),
+                _ if undead => Vec3::new(0.05, 0.05, 0.03),
+                _ => BLOOD,
+            };
+            bursts.write(Burst { at: at.translation + Vec3::Y * 0.35, away, color, count: 9 });
+        }
+        let after = match power {
+            Some(Power::Burning) => Some((Harm::Fire, 4.0, 3.0)),
+            Some(Power::Venomous) => Some((Harm::Poison, 4.0, 4.0)),
+            Some(Power::Bleeding) if !undead => Some((Harm::Blow, 3.5, 4.0)),
+            _ => None,
+        };
+        if let Some((kind, per_second, seconds)) = after {
+            afflict.write(Afflict { target, by, kind, per_second, seconds });
         }
         if health.now <= 0.0 {
             character.dead = true;
@@ -322,6 +573,19 @@ fn apply_damage(
             // Bodies can be stepped over and searched, but don't block.
             commands.entity(target).insert(CollisionLayers::new(Layer::Item, Layer::World));
             died.write(Died { target, by });
+        }
+        if power == Some(Power::Leeching)
+            && let Ok((mut health, ..)) = people.get_mut(by)
+        {
+            health.heal(done * 0.25);
+        }
+        if is_player
+            && kind == Harm::Blow
+            && !lingering
+            && by != target
+            && bag.warded(Power::Thorns)
+        {
+            all.push(Hurt { push: 0.0, lingering: true, ..Hurt::new(by, target, 5.0) });
         }
     }
 }
@@ -375,7 +639,7 @@ fn fall(
             commands.spawn((
                 Life,
                 Name::new("Log"),
-                Pickup(Item::Wood),
+                Pickup(Item::Wood, 1),
                 items.get(Item::Wood),
                 Transform::from_translation(position).with_rotation(
                     Quat::from_rotation_y(i as f32 * 1.7 % 0.7 - 0.35)
@@ -464,50 +728,117 @@ fn sees(space: &SpatialQuery, at: Vec3, forward: Vec3, there: Vec3) -> bool {
         && space.cast_ray((at + Vec3::Y * 0.6).real(), way, distance, true, &walls).is_none()
 }
 
+/// What the player is searching.
+#[derive(Resource, Default)]
+pub struct Looting {
+    pub from: Option<Entity>,
+    pub row: usize,
+    /// Someone has seen it already, so the rest makes it no worse.
+    caught: bool,
+    /// It was closed in this frame, and the same key mustn't open anything else.
+    pub closed: bool,
+}
+
+/// Picking things up, and choosing what to take out of chests and pockets.
 #[allow(clippy::too_many_arguments)]
 fn pick_up(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    controls: Res<Controls>,
+    mut controls: ResMut<Controls>,
+    mut looting: ResMut<Looting>,
     mut target: ResMut<Target>,
     pickups: Query<&Pickup>,
-    mut loot: Query<&mut Loot>,
+    mut loot: Query<(&mut Loot, &Transform)>,
     mut inventory: ResMut<Inventory>,
     mut notices: ResMut<Notices>,
     owned: Query<&Owned>,
     player: Single<(Entity, &Transform), With<Player>>,
-    npcs: Query<(&Npc, &Character, &Transform)>,
+    mut npcs: Query<(&mut Npc, &Character, &Transform)>,
     space: SpatialQuery,
     mut story: ResMut<Story>,
 ) {
-    if !controls.active() || !keys.just_pressed(KeyCode::KeyE) {
-        return;
-    }
-    let Some(entity) = target.0 else { return };
-    if let Ok(&Pickup(item)) = pickups.get(entity) {
-        inventory.add(item, 1);
-        notices.push(format!("+1 {}", item.name()));
-        if owned.get(entity).is_ok_and(|owner| !story.may_take(*owner)) {
-            let me = player.1.translation;
-            let witness = npcs.iter().find(|(npc, body, at)| {
-                npc.side == Side::Village
-                    && !body.dead
-                    && sees(&space, at.translation, body.forward(), me)
-            });
-            if let Some((npc, ..)) = witness {
-                story.crimes += 1;
-                notices.push(format!("{} saw you steal that", npc.name));
+    looting.closed = false;
+    let me = player.1.translation;
+    let mut taken = Vec::new();
+    let from;
+    if controls.panel == Panel::Loot {
+        let found = looting.from.and_then(|entity| Some((entity, loot.get_mut(entity).ok()?)));
+        let leave = keys.any_just_pressed([KeyCode::Tab, KeyCode::Escape]);
+        let Some((entity, (mut loot, _))) =
+            found.filter(|(_, (_, at))| !leave && at.translation.distance(me) < 4.5)
+        else {
+            controls.panel = Panel::None;
+            looting.closed = true;
+            return;
+        };
+        from = entity;
+        let rows = loot.0.len().max(1);
+        if keys.any_just_pressed([KeyCode::ArrowDown, KeyCode::KeyS]) {
+            looting.row = (looting.row + 1) % rows;
+        }
+        if keys.any_just_pressed([KeyCode::ArrowUp, KeyCode::KeyW]) {
+            looting.row = (looting.row + rows - 1) % rows;
+        }
+        looting.row = looting.row.min(rows - 1);
+        if keys.just_pressed(KeyCode::KeyF) {
+            taken = std::mem::take(&mut loot.0);
+        } else if keys.any_just_pressed([KeyCode::KeyE, KeyCode::Enter]) && !loot.0.is_empty() {
+            taken.push(loot.0.remove(looting.row));
+            looting.row = looting.row.min(loot.0.len().saturating_sub(1));
+        }
+        if loot.0.is_empty() {
+            controls.panel = Panel::None;
+            looting.closed = true;
+        }
+    } else {
+        if !controls.active() || !keys.just_pressed(KeyCode::KeyE) {
+            return;
+        }
+        let Some(entity) = target.0 else { return };
+        from = entity;
+        if let Ok(&Pickup(item, count)) = pickups.get(entity) {
+            taken.push((item, count));
+            looting.caught = false;
+            commands.entity(entity).despawn();
+            target.0 = None;
+        } else if let Ok((loot, _)) = loot.get(entity) {
+            if loot.0.is_empty() {
+                notices.push("Nothing left");
+            } else {
+                *looting = Looting { from: Some(entity), ..default() };
+                controls.panel = Panel::Loot;
             }
         }
-        commands.entity(entity).despawn();
-        target.0 = None;
-    } else if let Ok(mut loot) = loot.get_mut(entity) {
-        if loot.0.is_empty() {
-            notices.push("Nothing left");
+    }
+    if taken.is_empty() {
+        return;
+    }
+    if !looting.caught
+        && let Ok(&owner) = owned.get(from)
+        && !story.may_take(owner)
+    {
+        let witness = npcs.iter().find(|(npc, body, at)| {
+            let theirs = match owner {
+                Owned::Place(group) => npc.group == group,
+                _ => npc.side == Side::Village,
+            };
+            theirs && !body.dead && sees(&space, at.translation, body.forward(), me)
+        });
+        if let Some(name) = witness.map(|w| w.0.name.clone()) {
+            looting.caught = true;
+            notices.push(format!("{name} saw you steal that"));
+            if let Owned::Place(group) = owner {
+                // Out in the woods there is no law, only them.
+                for (mut npc, ..) in npcs.iter_mut().filter(|n| n.0.group == group) {
+                    npc.enrage(player.0);
+                }
+            } else {
+                story.crimes += 1;
+            }
         }
-        for (item, count) in loot.0.drain(..) {
-            inventory.add(item, count);
-            notices.push(format!("+{count} {}", item.name()));
-        }
+    }
+    for (item, count) in taken {
+        inventory.add(item, count);
+        notices.push(format!("+{}", item.many(count)));
     }
 }

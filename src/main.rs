@@ -1,4 +1,10 @@
+mod beast;
+mod boat;
+mod body;
+mod brew;
 mod buildings;
+mod comfort;
+mod craft;
 mod dialogue;
 mod events;
 mod hud;
@@ -9,12 +15,16 @@ mod menu;
 mod meshes;
 mod npc;
 mod people;
+mod places;
 mod player;
 mod playtest;
+mod pose;
+mod ranged;
 mod sound;
 mod story;
 mod terrain;
 mod textures;
+mod unique;
 mod world;
 
 use avian3d::prelude::*;
@@ -80,6 +90,15 @@ fn main() -> AppExit {
             dialogue::plugin,
             events::plugin,
             hud::plugin,
+        ))
+        .add_plugins((
+            brew::plugin,
+            ranged::plugin,
+            craft::plugin,
+            comfort::plugin,
+            places::plugin,
+            beast::plugin,
+            boat::plugin,
         ));
 
     if let Some((dir, scenario, show)) = playtest {

@@ -2,8 +2,11 @@
 //! troubles, all rolled fresh from a random seed. Nothing is ever saved.
 
 use crate::{
-    items::{Inventory, Item, KEEPSAKES, RELICS},
+    craft::Trade,
+    items::{Crop, Inventory, Item, KEEPSAKES, RELICS},
+    magic::{School, Spell},
     terrain::{self, CAMP, CITY, RUIN, Rng, VILLAGE},
+    unique::Grade,
     world::Owned,
 };
 use bevy::prelude::*;
@@ -71,6 +74,44 @@ const NAMES: [&str; 60] = [
     "Ysabeau",
     "Yvette",
 ];
+/// Those of them that women have.
+const WOMEN: [&str; 29] = [
+    "Agnes",
+    "Alys",
+    "Aveline",
+    "Beatrix",
+    "Blanche",
+    "Cecily",
+    "Clemence",
+    "Constance",
+    "Edith",
+    "Eleanor",
+    "Emma",
+    "Gisela",
+    "Hawise",
+    "Heloise",
+    "Hildegard",
+    "Ida",
+    "Isabel",
+    "Jutta",
+    "Mabel",
+    "Margery",
+    "Matilda",
+    "Petronilla",
+    "Philippa",
+    "Rohese",
+    "Rosamund",
+    "Sibyl",
+    "Wymarc",
+    "Ysabeau",
+    "Yvette",
+];
+
+/// Whether this is what a woman is called, with or without a title.
+pub fn is_woman(name: &str) -> bool {
+    name.split(' ').any(|word| WOMEN.contains(&word))
+}
+
 const BYNAMES: [&str; 20] = [
     "the Lame",
     "Half-Ear",
@@ -201,6 +242,21 @@ impl Quest {
     }
 }
 
+/// A faith that some people in the woods have made up, or found.
+#[derive(Clone, Debug)]
+pub struct Cult {
+    pub group: u32,
+    pub name: String,
+    pub creed: String,
+    pub origin: String,
+    /// What they want before they share their book.
+    pub offering: (Item, u32),
+    pub book: Spell,
+    pub joined: bool,
+    /// They attack whoever comes near, and don't listen.
+    pub fanatic: bool,
+}
+
 #[derive(Resource)]
 pub struct Story {
     pub rng: Rng,
@@ -231,6 +287,14 @@ pub struct Story {
     /// How the main story turned out, once it has.
     pub ending: Option<String>,
     pub quests: Vec<Quest>,
+    pub cults: Vec<Cult>,
+    /// What the church teaches everyone who asks.
+    pub heal: Spell,
+    pub healer: bool,
+    /// Places in the woods where nobody is left alive.
+    pub abandoned: Vec<u32>,
+    /// Trades that somebody has taught the player.
+    pub taught: Vec<Trade>,
     /// How badly the player has behaved towards the village.
     pub crimes: u32,
     pub kills: u32,
@@ -303,6 +367,11 @@ impl Story {
             relic_returned: false,
             ending: None,
             quests: Vec::new(),
+            cults: Vec::new(),
+            heal: Spell::roll(&mut Rng::new(seed ^ 0xBEA7), Some(School::Heal), Grade::Worn),
+            healer: false,
+            abandoned: Vec::new(),
+            taught: Vec::new(),
             crimes: 0,
             kills: 0,
             friends: 0,
@@ -346,11 +415,73 @@ impl Story {
             Owned::Smith => self.armed,
             Owned::Church => self.lettered,
             Owned::Household => false,
+            Owned::Place(group) => {
+                self.abandoned.contains(&group)
+                    || self.cults.iter().any(|c| c.group == group && c.joined)
+            }
         }
     }
 
     pub fn note(&mut self, entry: impl Into<String>) {
         self.journal.push(entry.into());
+    }
+
+    /// Makes up a faith for a group of people. Returns its number.
+    pub fn add_cult(&mut self, group: u32) -> usize {
+        let who = self.pick(&["Children", "Brethren", "Widows", "Keepers", "Servants", "Lambs"]);
+        let what = self.pick(&[
+            "the Hollow Oak",
+            "the Second Moon",
+            "the Drowned Bell",
+            "the Unlit Candle",
+            "the Antlered Saint",
+            "the Patient Worm",
+            "the Last Harvest",
+            "the Ninth Hour",
+        ]);
+        let belief = self.pick(&[
+            "The world ended forty years ago. We are what it dreams while it cools.",
+            "God made two books. The bishops kept the dull one.",
+            "Everything that is buried comes up again. Wheat does. Why not us?",
+            "There is a door in every tree, and we have been knocking for eleven years.",
+            "Sleep is where we are from. This, here, is the falling.",
+            "Whatever you feed becomes holy. We feed the fire, and it answers.",
+        ]);
+        let rule = self.pick(&[
+            "So we eat nothing red.",
+            "So we never say our mothers' names.",
+            "So we walk backwards on Fridays. You get used to it.",
+            "So we keep one of us awake, always.",
+            "So we own nothing that can't be carried or burned.",
+        ]);
+        let origin = self.pick(&[
+            "I was a tax collector. One night the coins began to speak, all at once, and they were ashamed.",
+            "Lightning struck the stone while I hid behind it. When I could hear again, I could hear everything.",
+            "I came here to hang myself. The branch refused. We talked until morning.",
+            "Our village burned, and in the ashes lay a book without a mark on it. What would you have done?",
+            "A stag looked at me for one whole day. I have been trying to deserve it since.",
+        ]);
+        let offering = [
+            (Item::Mushroom, 3),
+            (Item::Berries, 3),
+            (Item::Flower, 4),
+            (Item::Coin, 20),
+            (Item::Bread, 2),
+            (Item::Herb, 3),
+        ][self.rng.index(6)];
+        let grade = crate::places::book_grade(&mut self.rng);
+        let book = Spell::roll(&mut self.rng, None, grade);
+        self.cults.push(Cult {
+            group,
+            name: format!("the {who} of {what}"),
+            creed: format!("{belief} {rule}"),
+            origin: origin.into(),
+            offering,
+            book,
+            joined: false,
+            fanatic: self.rng.unit() < 0.67,
+        });
+        self.cults.len() - 1
     }
 
     /// Makes up a problem for a villager to have.
@@ -387,7 +518,19 @@ impl Story {
                         "I mean to have a proper lock made. The smith wants ore up front.",
                     ),
                     (Item::Berries, 3, 6, "It's a birthday. Don't laugh. We have so few of them."),
-                ][self.rng.index(6)];
+                    (
+                        Item::Produce(Crop::Turnip),
+                        3,
+                        5,
+                        "Rot got into the cellar. If you can farm, I can pay. If you can't, learn.",
+                    ),
+                    (
+                        Item::Produce(Crop::Wheat),
+                        3,
+                        5,
+                        "There's no flour left and winter is honest about its plans.",
+                    ),
+                ][self.rng.index(8)];
                 let count = few + self.rng.index(many - few + 1);
                 (Task::Fetch(item, count as u32), plea.to_string())
             }
@@ -410,9 +553,10 @@ impl Story {
                 (Task::Find(item, place), plea)
             }
         };
-        let reward = match self.rng.index(4) {
+        let reward = match self.rng.index(5) {
             0 => (Item::IronIngot, 2),
             1 => (Item::Stew, 2),
+            2 => (Item::found(&mut self.rng, 0.5), 1),
             _ => (Item::Coin, 15 + self.rng.index(26) as u32),
         };
         self.quests.push(Quest {

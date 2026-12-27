@@ -16,7 +16,8 @@ import bevy_pbr::render::{
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var smoothly: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(105) var mood: texture_2d<f32>;
 
-const MAP: vec2<f32> = vec2<f32>(512.0, 256.0);
+const MAP: vec2<f32> = vec2<f32>(768.0, 256.0);
+const CORNER: vec2<f32> = vec2<f32>(-512.0, -128.0);
 
 struct Layer {
     color: vec3<f32>,
@@ -44,7 +45,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let dx = dpdx(p);
     let dy = dpdy(p);
     // Half a texel in, since the grid's points are the middles of texels.
-    let at = ((p + MAP * 0.5) * 2.0 + 0.5) / (MAP * 2.0 + 1.0);
+    let at = ((p - CORNER) * 2.0 + 0.5) / (MAP * 2.0 + 1.0);
     let what = textureSampleLevel(cover, smoothly, at, 0.0);
     let how = textureSampleLevel(mood, smoothly, at, 0.0);
     let steep = 1.0 - smoothstep(0.72, 0.86, pbr.world_normal.y);

@@ -89,13 +89,31 @@ def table(k, x, y, z, long=1.5, wide=0.75, turn=0.0):
     k.solid(at(0, 0, 0.39), (wide, long, 0.78), turn)
 
 
-def bench(k, x, y, z, long=1.4, turn=0.0):
+def bench(k, x, y, z, long=1.4, turn=0.0, face=1):
+    """`face` is the side that people on it look towards."""
     spin = rotation((0, 0, turn))
     at = lambda px, py, pz: vec(x, y, z) + spin @ vec(px, py, pz)
     k.block("oak", at(0, 0, 0.44), (0.27, long, 0.05), turn, k.tone(1.1))
     for sy in (-1, 1):
         k.block("oak", at(0, sy * long * 0.38, 0.21), (0.24, 0.05, 0.42), turn, k.tone(0.9))
     k.solid(at(0, 0, 0.23), (0.28, long, 0.46), turn)
+    for i in range(max(1, int(long / 0.8))):
+        along = (i + 0.5) * long / max(1, int(long / 0.8)) - long / 2
+        k.spot("seat", at(0, along, 0.47), turn + face * math.pi / 2)
+
+
+def chair(k, x, y, z, turn=0.0):
+    """Looks towards -Y before turning."""
+    spin = rotation((0, 0, turn))
+    at = lambda px, py, pz: vec(x, y, z) + spin @ vec(px, py, pz)
+    k.block("oak", at(0, 0, 0.45), (0.44, 0.42, 0.05), turn, k.tone(1.1))
+    for sx in (-1, 1):
+        k.beam([at(sx * 0.18, -0.17, 0), at(sx * 0.18, -0.17, 0.44)], 0.055, tint=k.tone(0.9))
+        k.beam([at(sx * 0.18, 0.18, 0), at(sx * 0.18, 0.18, 0.5), at(sx * 0.18, 0.24, 1.0)], 0.055, tint=k.tone(0.9))
+    for h in (0.66, 0.90):
+        k.block("oak", at(0, 0.19 + h * 0.04, h), (0.40, 0.03, 0.12), turn, k.tone(1.0))
+    k.solid(at(0, 0, 0.23), (0.42, 0.42, 0.46), turn)
+    k.spot("seat", at(0, -0.02, 0.48), turn)
 
 
 def bed(k, x, y, z, turn=0.0, cover=(0.30, 0.09, 0.07)):
@@ -111,6 +129,7 @@ def bed(k, x, y, z, turn=0.0, cover=(0.30, 0.09, 0.07)):
     k.lump("cloth", at(0, -0.25, 0.46), (1.12, 1.5, 0.25), np.array(cover) * 1.6, 0.07)
     k.lump("cloth", at(0, 0.76, 0.54), (0.7, 0.36, 0.2), np.array((0.85, 0.78, 0.62)), 0.06)
     k.solid(at(0, 0, 0.28), (1.0, 2.05, 0.56), turn)
+    k.spot("bed", at(0, 0, 0.58), turn)
 
 
 def chimney(k, x, y, low, high, wide=0.95, deep=0.7, mat="rubble"):
@@ -190,6 +209,7 @@ def cottage(name, seed, width, depth, tall=2.35, pitch=0.90, lime=LIME, preview=
     table(k, w - 0.85, -d * 0.18, floor, 1.4)
     k.spot("table", (w - 0.85, -d * 0.18, floor + 0.80))
     bench(k, w - 1.55, -d * 0.18, floor, 1.2)
+    chair(k, w - 0.85, -d * 0.18 + 0.98, floor)
     k.finish(name, preview=preview)
 
 
@@ -263,7 +283,7 @@ def inn(name, preview):
         table(k, x, y, floor, 1.9, 0.85)
         k.spot(f"table{i}", (x, y, floor + 0.80))
         for sx in (-1, 1):
-            bench(k, x + sx * 0.78, y, floor, 1.7)
+            bench(k, x + sx * 0.78, y, floor, 1.7, face=-sx)
     for i in range(4):
         k.block("oak", (-2.6, 1.45 + 0.17 * i, floor + 1.06), (2.6, 0.165, 0.06), 0, k.tone(1.1))
     k.wall("oak", (-3.9, 1.5), (-1.3, 1.5), floor, floor + 1.03, 0.06, tint=k.tone(0.9))
@@ -272,6 +292,7 @@ def inn(name, preview):
     k.spot("keeper", (-2.6, 2.35, floor))
     for x in (-3.9, -3.2):
         barrel_at(k, x, d - 0.65, floor)
+    bed(k, w - 0.85, 1.15, floor, cover=(0.10, 0.14, 0.26))
     # A sign on an iron arm.
     k.beam([(w + 0.05, -d - jut, 3.9), (w + 1.35, -d - jut, 3.95)], 0.09, 0.11)
     k.beam([(w + 0.05, -d - jut, 3.3), (w + 0.75, -d - jut, 3.88)], 0.07, 0.08)
@@ -337,6 +358,7 @@ def smithy(name, preview):
     k.beam([a + (-0.25, 0, 0.80), a + (-0.44, 0, 0.80), a + (-0.56, 0, 0.82)], 0.09, 0.08, mat="iron", tint=0.24)
     k.solid(a + (0, 0, 0.42), (0.6, 0.5, 0.84))
     k.spot("smith", a + (0, -0.95, 0))
+    k.spot("anvil", a + (0, 0, 0.84))
     # A rack for swords and a stand for mail on the wall side.
     table(k, 2.0, 1.1, floor, 1.6)
     k.spot("table", (2.0, 1.1, floor + 0.80))
@@ -615,6 +637,7 @@ def ruin(name, preview):
     k.beam([(-w + 0.4, 0.9, 1.4), (-w + 3.7, 0.9, 1.4)], 0.12, rough=0.03)
     for i in range(2):
         k.lump("cloth", (-w + 1.2 + i * 1.1, 2.3, 0.08), (0.8, 1.8, 0.2), (0.42, 0.34, 0.25), 0.08)
+        k.spot("bed", (-w + 1.2 + i * 1.1, 2.3, 0.18))
     k.spot("inside", (-2.0, 1.4, 0))
     k.spot("fire", (0.8, -0.8, 0))
     k.spot("chest", (3.4, 2.5, 0))
@@ -850,11 +873,12 @@ def keep(name, preview):
             k.lump("iron", (sx * 0.46, yy, z + (0.82 if yy < y else 2.12)), (0.14, 0.14, 0.14), (1.1, 0.75, 0.25), 0.0)
     k.solid((0, y, z + 0.6), (1.1, 0.9, 1.2))
     k.spot("throne", (0, y - 1.0, z))
+    k.spot("seat", (0, y - 0.05, z + 0.67))
     k.block("cloth", (0, -1.2, floor + 0.012), (1.7, 11.6, 0.02), 0, (0.50, 0.05, 0.045), bevel=0.001)
     for sx in (-1, 1):
         table(k, sx * 2.0, 0.2, floor, 5.0, 0.95)
         k.spot(f"table{(sx + 1) // 2}", (sx * 2.0, 0.2, floor + 0.80))
-        bench(k, sx * 2.75, 0.2, floor, 4.6)
+        bench(k, sx * 2.75, 0.2, floor, 4.6, face=-sx)
         for y in (-2.6, 1.2, 5.0):
             x = sx * (w - t / 2 - 0.05)
             p = np.array([[(x, y + u + 0.0, 6.4 - v) for u in np.linspace(-0.8, 0.8, 9)] for v in np.linspace(0, 3.0, 12)])
@@ -977,6 +1001,7 @@ def tent(k):
     k.beam([(0, -d - 0.15, peak + 0.01), (0, d + 0.15, peak + 0.01)], 0.07)
     k.lump("cloth", (0, 0.2, 0.08), (0.85, 1.9, 0.2), (0.35, 0.28, 0.20), 0.07)
     k.lump("cloth", (0, 1.0, 0.16), (0.6, 0.32, 0.18), (0.55, 0.45, 0.32), 0.07)
+    k.spot("bed", (0, 0.2, 0.18))
 
 
 def crate(k):
@@ -1042,6 +1067,29 @@ def fire_pit(k):
 
 def log_seat(k):
     k.beam([(-0.95, 0, 0.21), (0.95, 0, 0.21)], 0.42, 0.42, tint=k.tone(0.8), rough=0.03, bevel=0.27, solid=True)
+    for x in (-0.45, 0.45):
+        k.spot("seat", (x, 0, 0.42), math.pi)
+
+
+def grave(k):
+    """A sunken mound with a leaning cross at its head."""
+    k.lump("rock", (0, 0, -0.02), (0.85, 1.95, 0.34), (0.30, 0.24, 0.17), 0.12)
+    for i in range(9):
+        a = math.tau * i / 9
+        s = k.rng.uniform(0.12, 0.2)
+        k.lump("rock", (math.cos(a) * 0.46, math.sin(a) * 1.0, 0.03), (s, s, s * 0.7), k.tone(0.8), 0.12)
+    k.beam([(0, 1.12, -0.3), (0.07, 1.16, 1.15)], 0.16, 0.10, up=(0, 1, 0), mat="ashlar", tint=k.tone(0.75), rough=0.03, solid=True)
+    k.beam([(-0.27, 1.15, 0.80), (0.38, 1.15, 0.86)], 0.15, 0.10, mat="ashlar", tint=k.tone(0.75), rough=0.03)
+
+
+def menhir(k):
+    """A standing stone, older than anybody's prayers."""
+    k.lathe("rock", (0, 0, -0.4), [(0, 0.44), (0.5, 0.42), (1.2, 0.36), (1.9, 0.31), (2.3, 0.20), (2.42, 0.02)], 9, (0.74, 0.78, 0.70), 0.07)
+    k.solid((0, 0, 0.9), (0.62, 0.62, 2.2))
+    for i in range(4):
+        s = k.rng.uniform(0.15, 0.3)
+        a = k.rng.random() * math.tau
+        k.lump("rock", (math.cos(a) * 0.55, math.sin(a) * 0.55, 0.02), (s, s, s * 0.7), k.tone(0.8), 0.12)
 
 
 def stall(k):
@@ -1090,6 +1138,107 @@ def boat(k):
     k.beam([(0.2, -1.6, 0.72), (0.45, 1.7, 0.75)], 0.05)
     k.lump("cloth", (-0.2, -0.5, 0.4), (0.8, 0.7, 0.35), (0.35, 0.33, 0.26), 0.2)
     k.solid((0, 0, 0.5), (1.6, 4.2, 1.0))
+
+
+def sailboat(k):
+    """Big enough for a few people and a sail. The bow is at -Y, and the water
+    reaches up to z = 0.42."""
+    ts, side = np.linspace(-1, 1, 21), np.linspace(0, 1, 9)
+    wide = lambda t: 1.15 * (1 - abs(t) ** 2.8) + 0.03
+    rim = lambda t: 1.05 + 0.62 * t * t * (1.25 if t < 0 else 0.8)
+    for sx in (-1, 1):
+        shell, uv = [], np.array([[(s * 1.3, t * 2.9) for s in side] for t in ts])
+        for inside in (0, 1):
+            p = np.array([[(sx * wide(t) * math.sin(s * math.pi / 2) ** 0.75 * (1 - 0.05 * inside), t * 3.4, 0.62 * abs(t) ** 3 + (rim(t) - 0.62 * abs(t) ** 3) * s**1.6 + 0.04 * inside) for s in side] for t in ts])
+            p[..., 0] += sx * 0.022 * (np.arange(9) % 2) * (1 - inside)
+            shell.append(p)
+        # Out and in again, so that it is known which side is which.
+        outer, inner = shell
+        k.grid("oak", np.concatenate([outer, inner[:, ::-1], outer[:, :1]], 1), np.concatenate([uv, uv[:, ::-1], uv[:, :1]], 1), k.tone(0.72))
+        k.beam([(sx * (wide(t) + 0.05), t * 3.4, rim(t) + 0.01) for t in ts], 0.09, 0.11, rough=0.004)
+        k.beam([(sx * 0.72, -1.7, 0.86), (sx * 0.80, 1.5, 0.90)], 0.055)
+    k.beam([(0, -3.25, 0.5), (0, -3.52, 1.35), (0, -3.58, 1.78)], 0.13, rough=0.01)
+    k.beam([(0, 3.25, 0.5), (0, 3.48, 1.3), (0, 3.50, 1.62)], 0.13, rough=0.01)
+    # A floor of loose boards, and benches.
+    # The sea must not show inside, so it lies above that and fills the hull.
+    floor = 0.53
+
+    def room(t):
+        keel = 0.62 * abs(t) ** 3 + 0.04
+        s = max(floor - 0.03 - keel, 0) / (rim(t) - keel)
+        return wide(t) * 0.95 * math.sin(min(s, 1) ** (1 / 1.6) * math.pi / 2) ** 0.75
+
+    # Dark wood underneath, so that no water shows between the boards.
+    under = []
+    for t in ts:
+        w = room(t) * 1.025
+        under.append([(x, t * 3.4, z) for x, z in ((-w, 0.495), (w, 0.495), (w, 0.475), (-w, 0.475), (-w, 0.495))])
+    under = np.array(under)
+    k.grid("oak", under, under[..., :2], 0.3)
+    for i in range(-5, 6):
+        inside = [t for t in np.linspace(-1, 1, 201) if room(t) > abs(i) * 0.19 + 0.05]
+        if inside:
+            a, b = inside[0] * 3.4, inside[-1] * 3.4
+            k.block("oak", (i * 0.19, (a + b) / 2, floor), (0.187, b - a, 0.035), 0, k.tone(0.95, 0.2), rough=0.004)
+    for y in (-1.75, -0.55, 0.95, 2.35):
+        k.block("oak", (0, y, 0.74), (wide(y / 3.4) * 1.78, 0.30, 0.05), 0, k.tone(1.05), rough=0.008)
+    # Mast, yard and a square sail, half full of wind.
+    k.beam([(0, -0.35, 0.3), (0.01, -0.33, 5.3)], 0.15, bevel=0.3, rough=0.01)
+    k.beam([(-1.75, -0.47, 4.75), (0, -0.50, 4.82), (1.75, -0.47, 4.75)], 0.10, bevel=0.3)
+    us, vs = np.linspace(-1, 1, 15), np.linspace(0, 1, 13)
+    sheets = []
+    for off in (0.006, -0.006):
+        p = np.array([[(u * (1.65 + 0.10 * v), -0.55 - 0.72 * math.sin(v * math.pi * 0.86) * (1 - 0.55 * u * u) + off, 4.74 - 2.85 * v + 0.10 * v * u * u) for u in us] for v in vs])
+        # Plain canvas, patched once and stained at the foot.
+        dirt = np.array([[np.array((0.80, 0.70, 0.52)) * (1 - 0.28 * v * v) * (0.82 if i in (9, 10) and 4 <= j <= 6 else 1) for i in range(15)] for j, v in enumerate(vs)])
+        sheets.append(np.concatenate([p, np.array([[(u * 1.6, v * 2.8) for u in us] for v in vs]), dirt], -1))
+    front, back = sheets
+    both = np.concatenate([front, back[:, ::-1], front[:, :1]], 1)
+    k.grid("cloth", both[..., :3], both[..., 3:5], both[..., 5:])
+    for sx in (-1, 1):
+        k.beam([(sx * 0.02, -0.33, 5.1), (sx * 1.12, 0.55, 1.08)], 0.018, mat="cloth", tint=(0.55, 0.45, 0.3))
+        k.beam([(sx * 1.74, -0.62, 1.92), (sx * 1.02, 1.5, 1.10)], 0.016, mat="cloth", tint=(0.55, 0.45, 0.3))
+    k.beam([(0, -0.33, 5.2), (0, -3.54, 1.74)], 0.018, mat="cloth", tint=(0.55, 0.45, 0.3))
+    # The steering oar, on the right as it should be.
+    k.beam([(-0.42, 2.45, 1.52), (-0.98, 3.0, 1.0), (-1.22, 3.25, 0.1)], 0.07)
+    k.block("oak", (-1.25, 3.3, -0.05), (0.05, 0.36, 0.85), 0, k.tone(0.9), rough=0.01)
+    k.lump("cloth", (0.30, -1.25, 0.60), (0.55, 0.5, 0.32), (0.45, 0.36, 0.24), 0.12)
+    barrel_at(k, -0.4, -2.3, 0.42)
+    for sx in (-1, 1):
+        k.solid((sx * 0.98, 0, 0.72), (0.16, 4.6, 0.72))
+    k.solid((0, -2.75, 0.8), (1.2, 0.9, 0.9))
+    k.solid((0, 3.0, 0.8), (1.0, 0.5, 0.9))
+    k.solid((0, 0, 0.47), (1.9, 5.4, 0.14))
+    k.spot("helm", (0, 2.35, 0.78))
+    for i, (x, y) in enumerate(((-0.45, 0.95), (0.45, 0.95), (0.4, -0.55))):
+        k.spot(f"bench{i}", (x, y, 0.78))
+
+
+def wreck(k):
+    """What the sea left of a ship: a keel, ribs and some planks."""
+    k.beam([(0, -5.2, 0.9), (0.02, -4.0, 0.16), (0, 0, 0.05), (0, 3.6, 0.10)], 0.30, 0.34, rough=0.03, solid=True)
+    ribs = {}
+    for i, y in enumerate(np.arange(-4.0, 3.6, 0.72)):
+        wide = 1.75 * (1 - abs(y / 5.6) ** 2.4)
+        for sx in (-1, 1):
+            # One side has mostly gone.
+            tall = (0.95 if sx < 0 else 0.42) * (0.75 + 0.5 * k.rng.random())
+            line = [(sx * wide * math.sin(s * math.pi / 2) ** 0.8, y + 0.05 * sx, 0.12 + 2.3 * s**1.7) for s in np.linspace(0, tall, 6)]
+            ribs[(sx, i)] = line
+            k.beam(line, 0.13, 0.17, up=(0, 1, 0), rough=0.02, tint=k.tone(0.72, 0.2), solid=(i % 2 == 0))
+    for row, (first, last) in enumerate(((0, 9), (0, 8), (1, 7), (0, 5), (2, 6))):
+        t = 0.24 + row * 0.13
+        line = []
+        for i in range(first, last + 1):
+            y = -4.0 + i * 0.72
+            wide = 1.80 * (1 - abs(y / 5.6) ** 2.4)
+            line.append((-wide * math.sin(t * math.pi / 2) ** 0.8 - 0.07, y, 0.12 + 2.3 * t**1.7))
+        k.beam(line, 0.045, 0.27, up=(0, 0, 1), rough=0.02, tint=k.tone(0.70, 0.25))
+    for x, y, turn, long in ((1.9, 1.0, 0.5, 2.2), (2.4, -1.4, -0.3, 1.7), (0.7, 4.3, 1.2, 1.9), (-2.6, -2.8, 0.9, 1.4)):
+        k.block("oak", (x, y, 0.05), (0.26, long, 0.05), turn, k.tone(0.7, 0.2), tilt=(0.05, 0.04), rough=0.02)
+    k.beam([(1.0, -3.6, 0.35), (2.2, 0.4, 0.20), (3.4, 4.0, 0.12)], 0.20, bevel=0.3, tint=k.tone(0.75), rough=0.02, solid=True)
+    k.lump("cloth", (1.7, 2.2, 0.12), (1.6, 1.0, 0.22), (0.50, 0.44, 0.34), 0.2)
+    k.solid((-1.35, -0.6, 0.55), (0.3, 5.0, 1.1))
 
 
 def jetty(k):
@@ -1152,7 +1301,11 @@ ALL = {
     "fire_pit": simple(98, fire_pit),
     "log_seat": simple(99, log_seat),
     "stall": simple(100, stall),
+    "grave": simple(106, grave),
+    "menhir": simple(107, menhir),
     "boat": simple(101, boat),
+    "sailboat": simple(108, sailboat, False),
+    "wreck": simple(109, wreck),
     "jetty": simple(102, jetty, False),
     "signpost": simple(103, signpost),
     "shrine": simple(104, shrine),

@@ -10,7 +10,8 @@ import bevy_pbr::render::{
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var depths: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var smoothly: sampler;
 
-const MAP: vec2<f32> = vec2<f32>(512.0, 256.0);
+const MAP: vec2<f32> = vec2<f32>(768.0, 256.0);
+const CORNER: vec2<f32> = vec2<f32>(-512.0, -128.0);
 
 fn hash(p: vec2<f32>) -> f32 {
     return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.547);
@@ -43,7 +44,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var pbr = pbr_input_from_standard_material(in, is_front);
     let p = in.world_position.xz;
     let t = globals.time;
-    let at = ((p + MAP * 0.5) * 2.0 + 0.5) / (MAP * 2.0 + 1.0);
+    let at = ((p - CORNER) * 2.0 + 0.5) / (MAP * 2.0 + 1.0);
     let depth = textureSampleLevel(depths, smoothly, at, 0.0).r * 8.0;
     let far = distance(view.world_position.xyz, in.world_position.xyz);
     let slope = swell(p, t, 1.0 - smoothstep(20.0, 120.0, far));

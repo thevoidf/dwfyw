@@ -3,9 +3,10 @@
 
 use crate::{
     Layer, Screen,
+    beast::Species,
     dialogue::Talk,
-    npc::Npc,
-    people::{Character, HEIGHT, Step},
+    npc::{Npc, Role, Side},
+    people::{Character, Step},
     player::Player,
     terrain::{self, Rng, smoothstep},
 };
@@ -51,6 +52,8 @@ pub struct Heard {
     pub own_steps: u32,
     pub other_steps: u32,
     pub mutters: u32,
+    /// Howls, roars and rattling bones.
+    pub cries: u32,
     /// How loud each of the `Around` sounds is now.
     pub around: [f32; 4],
     pub underfoot: Option<Surface>,
@@ -85,6 +88,7 @@ const AROUND: [Around; 4] = [Around::Wind, Around::Rustle, Around::Birds, Around
 struct Clips {
     steps: Vec<Vec<f32>>,
     mutters: Vec<Vec<f32>>,
+    cries: Vec<Vec<f32>>,
     around: Vec<Vec<f32>>,
 }
 
@@ -96,10 +100,21 @@ struct Sounds {
     /// Several for each surface.
     steps: Vec<Handle<AudioSource>>,
     mutters: Vec<Handle<AudioSource>>,
+    /// In the order of `Cry`.
+    cries: Vec<Handle<AudioSource>>,
     rng: Rng,
 }
 
 const STEPS_EACH: usize = 5;
+
+/// What those have to say who don't speak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cry {
+    Howl,
+    Growl,
+    Roar,
+    Rattle,
+}
 
 fn finish(
     mut commands: Commands,
@@ -119,6 +134,7 @@ fn finish(
     commands.insert_resource(Sounds {
         steps: clips.steps.iter().map(&mut add).collect(),
         mutters: clips.mutters.iter().map(&mut add).collect(),
+        cries: clips.cries.iter().map(&mut add).collect(),
         rng: Rng::new(77),
     });
     commands.remove_resource::<Making>();
@@ -149,7 +165,7 @@ fn underfoot(feet: Vec3) -> Surface {
 fn tread(
     mut commands: Commands,
     mut steps: MessageReader<Step>,
-    people: Query<(&Transform, &LinearVelocity, Has<Player>), With<Character>>,
+    people: Query<(&Transform, &LinearVelocity, &Character, Has<Player>)>,
     player: Query<&Transform, With<Player>>,
     mut sounds: ResMut<Sounds>,
     mut heard: ResMut<Heard>,
@@ -157,16 +173,18 @@ fn tread(
 ) {
     let Ok(me) = player.single() else { return steps.clear() };
     for &Step(who) in steps.read() {
-        let Ok((at, velocity, mine)) = people.get(who) else { continue };
+        let Ok((at, velocity, body, mine)) = people.get(who) else { continue };
         if at.translation.distance(me.translation) > 24.0 {
             continue;
         }
-        let surface = underfoot(at.translation - Vec3::Y * HEIGHT * 0.5);
+        let surface = underfoot(at.translation - Vec3::Y * body.size.half);
         let kind = SURFACES.iter().position(|&s| s == surface).unwrap();
         let which = kind * STEPS_EACH + sounds.rng.index(STEPS_EACH);
         let clip = sounds.steps[which].clone();
+        // Paws are quieter than boots.
+        let light = if body.beast { 0.45 } else { 1.0 };
         let hurry = 0.6 + 0.4 * smoothstep(2.0, 7.0, velocity.length());
-        let volume = Volume::Linear(if mine { 0.42 } else { 0.8 } * hurry * loud.0);
+        let volume = Volume::Linear(if mine { 0.42 } else { 0.8 } * light * hurry * loud.0);
         let speed = sounds.rng.range(0.92, 1.08);
         let settings = PlaybackSettings::DESPAWN.with_volume(volume).with_speed(speed);
         if mine {
@@ -211,7 +229,11 @@ fn mutter(
                 return;
             }
             let near = npcs.iter().filter(|(_, npc, body, at)| {
-                !body.dead && npc.foe.is_none() && at.translation.distance(me.translation) < 11.0
+                !body.dead
+                    && (npc.foe.is_none() || npc.role.undead() || npc.side == Side::Beast)
+                    && npc.side != Side::Game
+                    && at.translation.distance(me.translation)
+                        < if npc.side == Side::Beast { 45.0 } else { 11.0 }
             });
             let near: Vec<Entity> = near.map(|n| n.0).collect();
             if near.is_empty() {
@@ -224,11 +246,40 @@ fn mutter(
         }
     };
     let Some((_, npc, _, at)) = speaker.and_then(|who| npcs.get(who).ok()) else { return };
+    let cry = match npc.role {
+        Role::Beast(Species::Lion) => Some(Cry::Roar),
+        // They howl to each other, and growl at everyone else.
+        Role::Beast(_) if npc.foe.is_none() => Some(Cry::Howl),
+        Role::Beast(_) => Some(Cry::Growl),
+        Role::Skeleton => Some(Cry::Rattle),
+        _ => None,
+    };
+    if let Some(cry) = cry {
+        // Some of it carries far.
+        let (volume, scale) = match cry {
+            Cry::Howl | Cry::Roar => (1.0, 0.09),
+            _ => (0.9, 0.3),
+        };
+        let speed = sounds.rng.range(0.9, 1.1);
+        heard.cries += 1;
+        commands.spawn((
+            AudioPlayer::new(sounds.cries[cry as usize].clone()),
+            PlaybackSettings::DESPAWN
+                .with_volume(Volume::Linear(volume * loud.0))
+                .with_speed(speed)
+                .with_spatial(true)
+                .with_spatial_scale(SpatialScale::new(scale)),
+            Transform::from_translation(at.translation),
+        ));
+        return;
+    }
     // Everyone keeps their own voice.
     let voice = npc.name.bytes().fold(7u32, |sum, b| sum.wrapping_mul(31).wrapping_add(b as u32));
     let pitch = 0.82 + (voice % 97) as f32 / 97.0 * 0.75;
     let which = sounds.rng.index(MUTTERS);
     let clip = sounds.mutters[which].clone();
+    // The dead have voices too, but slow and low ones.
+    let pitch = if npc.role == Role::Zombie { 0.42 } else { pitch };
     let speed = pitch * sounds.rng.range(0.97, 1.03);
     let mouth = at.translation + Vec3::Y * 0.7;
     heard.mutters += 1;
@@ -254,7 +305,12 @@ fn mix(at: Vec3, sheltered: bool) -> [f32; 4] {
     }
     let woods = smoothstep(0.03, 0.45, woods);
     let alive = 1.0 - 0.9 * smoothstep(0.35, 0.8, dead);
-    let sea = 1.0 - smoothstep(-203.0, -120.0, at.x);
+    let sea = if terrain::on_island(at.xz()) {
+        // It is never far from there.
+        0.62 + 0.38 * smoothstep(30.0, 62.0, at.xz().distance(terrain::ISLE.center))
+    } else {
+        1.0 - smoothstep(-203.0, -120.0, at.x)
+    };
     let walls = if sheltered { 0.35 } else { 1.0 };
     [
         (0.40 - 0.12 * woods) * walls,
@@ -302,6 +358,7 @@ impl Clips {
             let around = around.map(|make| scope.spawn(make));
             Self {
                 steps: steps.collect(),
+                cries: vec![howl(), growl(), roar(), rattle()],
                 mutters: (0..MUTTERS).map(|i| mumble(&mut Rng::new(i as u64 + 900))).collect(),
                 around: around.into_iter().map(|job| job.join().unwrap()).collect(),
             }
@@ -515,6 +572,79 @@ fn mumble(rng: &mut Rng) -> Vec<f32> {
     level(out, 0.75)
 }
 
+/// One long voice. `pitch` and `strength` change over its length, 0..1, and
+/// `rough` is how much it breaks up.
+fn voice(
+    seed: u64,
+    seconds: f32,
+    pitch: impl Fn(f32) -> f32,
+    strength: impl Fn(f32) -> f32,
+    rough: f32,
+    mouth: [(f32, f32, f32); 3],
+) -> Vec<f32> {
+    let mut rng = Rng::new(seed);
+    let mut out = silence(seconds);
+    let mut bands = mouth.map(|(pitch, q, _)| Band::new(pitch, q));
+    let (mut phase, mut shake, mut slow) = (0.0f32, 0.0f32, 0.0f32);
+    let count = out.len() as f32;
+    for (i, sample) in out.iter_mut().enumerate() {
+        let u = i as f32 / count;
+        shake += (hiss(&mut rng) - shake) * 0.012;
+        slow += (hiss(&mut rng) - slow) * 0.0015;
+        let now = pitch(u) * (1.0 + slow * 0.5 + shake * rough * 1.6);
+        phase = (phase + now / RATE).fract();
+        let throat = if phase < 0.6 { (phase / 0.6 * PI).sin().powi(2) } else { 0.0 };
+        let source = (throat - 0.3) * (1.0 + shake * rough * 9.0) + hiss(&mut rng) * 0.25 * rough;
+        let ring = bands.iter_mut().zip(mouth).map(|(b, m)| b.pass(source) * m.2).sum::<f32>();
+        *sample = ring * strength(u);
+    }
+    level(out, 0.8)
+}
+
+fn howl() -> Vec<f32> {
+    let pitch = |u: f32| {
+        let rise = 290.0 + 250.0 * smoothstep(0.0, 0.18, u);
+        rise - 60.0 * smoothstep(0.3, 0.55, u) - 190.0 * smoothstep(0.72, 1.0, u)
+    };
+    let strength = |u: f32| smoothstep(0.0, 0.12, u) * (1.0 - smoothstep(0.65, 1.0, u));
+    let mouth = [(480.0, 3.0, 2.0), (950.0, 5.0, 0.5), (1500.0, 6.0, 0.12)];
+    let mut out = voice(21, 3.4, pitch, strength, 0.05, mouth);
+    // The hills answer.
+    let d = (0.31 * RATE) as usize;
+    out.extend(silence(0.8));
+    for i in d..out.len() {
+        out[i] += out[i - d] * 0.25;
+    }
+    level(out, 0.7)
+}
+
+fn growl() -> Vec<f32> {
+    let strength = |u: f32| smoothstep(0.0, 0.15, u) * (1.0 - smoothstep(0.7, 1.0, u));
+    let mouth = [(280.0, 2.0, 1.6), (700.0, 3.0, 1.0), (1700.0, 3.0, 0.35)];
+    voice(22, 1.5, |u| 62.0 + 16.0 * (u * PI).sin(), strength, 1.0, mouth)
+}
+
+fn roar() -> Vec<f32> {
+    let pitch = |u: f32| 74.0 + 70.0 * smoothstep(0.0, 0.2, u) - 78.0 * smoothstep(0.35, 1.0, u);
+    let strength = |u: f32| smoothstep(0.0, 0.16, u) * (1.0 - smoothstep(0.45, 1.0, u)).powi(2);
+    let mouth = [(230.0, 1.4, 2.2), (520.0, 2.0, 1.5), (1150.0, 2.5, 0.5)];
+    voice(23, 2.6, pitch, strength, 0.8, mouth)
+}
+
+/// Dry bones knocking against each other.
+fn rattle() -> Vec<f32> {
+    let mut rng = Rng::new(24);
+    let mut out = silence(1.1);
+    let mut at = 0.01;
+    while at < 0.8 {
+        let (pitch, loud) = (rng.range(900.0, 2600.0), rng.range(0.3, 1.0));
+        burst(&mut out, &mut rng, at, pitch, 6.0, 0.007, loud);
+        knock(&mut out, at, pitch * 0.5, 0.009, loud * 0.5);
+        at += rng.range(0.025, 0.11);
+    }
+    level(out, 0.7)
+}
+
 const BLEND: f32 = 2.0;
 
 /// Makes the end run into the beginning, so that it can go round for ever.
@@ -713,7 +843,9 @@ mod tests {
     fn every_sound_can_be_heard_and_none_is_broken() {
         let clips = Clips::make();
         assert_eq!(clips.steps.len(), SURFACES.len() * STEPS_EACH);
-        for clip in clips.steps.iter().chain(&clips.mutters).chain(&clips.around) {
+        for clip in
+            clips.steps.iter().chain(&clips.mutters).chain(&clips.cries).chain(&clips.around)
+        {
             assert!(clip.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
             assert!(loudness(clip) > 0.01, "too quiet: {}", loudness(clip));
         }

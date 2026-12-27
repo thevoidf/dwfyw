@@ -2,8 +2,8 @@
 
     blender -b --factory-startup -P art/land.py -- [--preview FILE]
 
-From west to east: the sea, the village, a forest, a meadow, more forest, and
-the city on its hill. The places here must match those in src/terrain.rs, which
+From west to east: an island, the sea, the village, a forest, a meadow, more
+forest, and the city on its hill. The places here must match those in src/terrain.rs, which
 a test there checks.
 
 The file holds, in little endian: columns and rows (u32 each), then that many
@@ -20,7 +20,9 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from surfaces import smoothstep  # noqa: E402
 
-WIDE, TALL = 512, 256  # metres
+WIDE, TALL = 512, 256  # metres of mainland, around the origin
+SEA = 256  # metres more to the west, with the island in them
+ISLE = (-400, 0, 62)  # x, z, radius
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets/land.bin")
 
 # x, z, radius, height above the sea.
@@ -114,12 +116,12 @@ def look(h, x, z):
     return top + (low - top) * fz, (b - a) * (1 - fz) + (d - c) * fz, low - top
 
 
-def erode(h, drops, seed):
-    """Rain: many drops at once, each carrying soil downhill and letting it go."""
+def erode(h, drops, seed, n=6000):
+    """Rain: `n` drops at once, each carrying soil downhill and letting it go. Too
+    many for the size of the land dig all at once and tear it apart."""
     rng = np.random.default_rng(seed)
     rows, cols = h.shape
-    for _ in range(drops // 6000):
-        n = 6000
+    for _ in range(drops // n):
         x, z = rng.random(n) * (cols - 2), rng.random(n) * (rows - 2)
         vx, vz, speed, water, soil = np.zeros(n), np.zeros(n), np.ones(n), np.ones(n), np.zeros(n)
         for _ in range(42):
@@ -247,6 +249,46 @@ def paint(h, beach, built):
     return (np.clip(layers, 0, 1) * 255 + 0.5).astype(np.uint8)
 
 
+def island():
+    """The land west of the mainland: an island with one rocky hill. It is made
+    on its own, so that changing it leaves the mainland as it is."""
+    z, x = np.mgrid[0 : TALL + 1, 0:SEA].astype(float)
+    x, z = x - WIDE / 2 - SEA, z - TALL / 2
+    cx, cz, r = ISLE
+    around = np.hypot((x - cx) / 1.12, (z - cz) / 0.92)
+    # Bays and headlands.
+    beach = r - around + (fbm(x, z, 40, 4, 201) - 0.5) * 34
+    h = 2.2 + (fbm(x, z, 34, 4, 205) - 0.42) * 9
+    hill = np.exp(-(((x - cx + 26) / 27) ** 2 + ((z - cz + 16) / 22) ** 2))
+    h = h + hill * (7 + 17 * ridged(x, z, 34, 5, 211))
+    h = erode(h, 40_000, 7, 1500)
+    assert np.abs(h).max() < 60, "the rain has torn the island apart"
+    low = np.where(beach < 0, np.maximum(beach * 0.16, -7.0), beach * 0.085)
+    h = h * smoothstep(4, 26, beach) + low * (1 - smoothstep(4, 26, beach))
+    # Cliffs in the west, where the weather comes from.
+    cliff = smoothstep(-20, -44, x - cx) * smoothstep(-3, 5, beach) * smoothstep(34, 14, beach)
+    h += cliff * (3 + 7 * ridged(x, z, 20, 4, 221))
+    # What covers it, twice as finely.
+    pad = lambda a: np.pad(a, ((0, 0), (0, 1)), mode="edge")
+    z, x = np.mgrid[0 : TALL * 2 + 1, 0 : SEA * 2] / 2
+    fine, beach = look(pad(h), x, z)[0], look(pad(beach), x, z)[0]
+    x, z = x - WIDE / 2 - SEA, z - TALL / 2
+    gz, gx = np.gradient(fine, 0.5)
+    flat = 1 / np.sqrt(1 + gx**2 + gz**2)
+    n = lambda size, seed, octaves=4: fbm(x, z, size, octaves, seed)
+    rock = smoothstep(0.86, 0.74, flat + (n(6, 230) - 0.5) * 0.16)
+    sand = smoothstep(13, 7, beach + (n(8, 231) - 0.5) * 7) * (1 - rock)
+    woods = smoothstep(14, 26, beach) * smoothstep(0.44, 0.56, n(26, 232, 3))
+    forest = woods * (0.40 + 0.6 * n(14, 233)) * smoothstep(0.66, 0.80, flat) * (1 - sand)
+    forest = np.maximum(forest, 0.03 * smoothstep(12, 20, beach) * (1 - rock))
+    # A place for the dead.
+    withered = smoothstep(0.50, 0.60, n(30, 234)) * smoothstep(8, 20, beach)
+    autumn = smoothstep(0.50, 0.66, n(30, 235))
+    litter = woods * smoothstep(0.35, 0.65, n(10, 236)) * (1 - sand) * 0.8
+    layers = np.stack([litter, 0 * x, rock, sand, autumn, withered, forest, n(7, 237)], -1)
+    return h, (np.clip(layers, 0, 1) * 255 + 0.5).astype(np.uint8)
+
+
 def preview(path, h, layers):
     c = layers[::2, ::2].astype(float) / 255
     color = np.array((0.16, 0.24, 0.07)) * (0.7 + 0.6 * c[..., 7:8])
@@ -275,12 +317,15 @@ def preview(path, h, layers):
 if __name__ == "__main__":
     x, z, h, beach, built = shape()
     layers = paint(h, beach, built)
+    west, cover = island()
+    print(f"  The seam is {np.abs(west[:, -1] - h[:, 0]).max():.2f} m high")
+    h, layers = np.concatenate([west, h], 1), np.concatenate([cover, layers], 1)
     with open(OUT, "wb") as file:
-        np.array([WIDE + 1, TALL + 1], "<u4").tofile(file)
+        np.array([SEA + WIDE + 1, TALL + 1], "<u4").tofile(file)
         h.astype("<f4").tofile(file)
         layers.tofile(file)
     print(f"MADE land: {h.min():.1f} to {h.max():.1f} m, {os.path.getsize(OUT) // 1024} KB")
     for name, (sx, sz, r, _) in SITES.items():
-        print(f"  {name}: {h[int(sz + TALL / 2), int(sx + WIDE / 2)]:.2f} m")
+        print(f"  {name}: {h[int(sz + TALL / 2), int(sx + WIDE / 2 + SEA)]:.2f} m")
     if "--preview" in sys.argv:
         preview(sys.argv[sys.argv.index("--preview") + 1], h, layers)

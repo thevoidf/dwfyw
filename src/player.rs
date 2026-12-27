@@ -2,12 +2,16 @@
 
 use crate::{
     Layer, Life, Screen,
+    body::{self, PALM},
+    brew::Buffs,
     interact::{Died, Health, Hurt},
-    items::{Inventory, Item, ItemModels},
+    items::{Cut, Inventory, Item, ItemModels},
+    menu,
     npc::Npc,
-    people::{self, BodySystems, Character, Held, Look, Outfit, Rig},
+    people::{self, BodySystems, Character, Hair, Held, Look, Outfit, Rig},
+    pose::{Grip, Stance, view_arm},
     story::{Background, Story},
-    terrain,
+    terrain::{self, smoothstep},
     textures::Materials,
 };
 use avian3d::{math::*, prelude::*};
@@ -17,6 +21,7 @@ use bevy::{
     core_pipeline::tonemapping::Tonemapping,
     input::mouse::AccumulatedMouseMotion,
     light::{NotShadowCaster, ShadowFilteringMethod},
+    mesh::skinning::SkinnedMeshInverseBindposes,
     pbr::AtmosphereSettings,
     post_process::bloom::Bloom,
     prelude::*,
@@ -39,12 +44,13 @@ pub fn plugin(app: &mut App) {
         .add_systems(
             Update,
             (
-                (grab_cursor, toggle_view, look, steer, hold_equipped)
+                (menu::pause, toggle_view, look, steer, hold_equipped)
                     .chain()
                     .in_set(PlayerSystems)
                     .before(BodySystems)
                     .run_if(in_state(Screen::Playing)),
-                place_camera
+                (place_camera, place_arms)
+                    .chain()
                     .after(PlayerSystems)
                     .before(crate::interact::InteractSystems)
                     .run_if(in_state(Screen::Playing)),
@@ -62,16 +68,28 @@ pub struct PlayerSystems;
 pub enum Panel {
     #[default]
     None,
+    /// Everything that is carried.
+    All,
+    Weapons,
+    Wears,
+    Food,
+    /// Whatever heals or helps and isn't a meal.
+    Potions,
+    /// Things without a use of their own.
     Items,
-    Craft,
+    /// Spells to choose from, and books that haven't been read.
+    Magic,
     Journal,
+    Craft,
     Talk,
+    /// Looking through a chest or somebody's pockets.
+    Loot,
 }
 
 /// Whether keys and mouse currently steer the character.
 #[derive(Resource, Default)]
 pub struct Controls {
-    /// The game has the mouse. Click to capture it, Esc to let go.
+    /// The game has the mouse. Without it, the pause menu is open.
     pub captured: bool,
     pub panel: Panel,
 }
@@ -125,12 +143,17 @@ impl Player {
     }
 }
 
-/// The forearm seen in first person, and the hand that holds things.
+/// A forearm seen in first person: the left or the right one.
 #[derive(Component)]
-struct ViewArm;
+struct ViewArm(usize);
 
+/// The hand at its end.
 #[derive(Component)]
-struct ViewHand;
+struct ViewHand(usize);
+
+/// What the right hand holds.
+#[derive(Component)]
+struct ViewItem;
 
 /// How hurt the player looks, 0..1. Fades quickly.
 #[derive(Resource, Default)]
@@ -173,6 +196,7 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 fn begin(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut binds: ResMut<Assets<SkinnedMeshInverseBindposes>>,
     materials: Res<Materials>,
     identity: Res<Identity>,
     camera: Single<Entity, With<Camera3d>>,
@@ -191,6 +215,7 @@ fn begin(
     let player = people::spawn(
         &mut commands,
         &mut meshes,
+        &mut binds,
         &materials,
         &identity.look,
         terrain::on_ground(terrain::START.x, terrain::START.y),
@@ -203,24 +228,39 @@ fn begin(
         Player::default(),
         Health::full(100.0),
     ));
-    let arm = commands
-        .spawn((
-            Life,
-            ViewArm,
-            Mesh3d(meshes.add(people::forearm(&identity.look))),
-            MeshMaterial3d(materials.cloth.clone()),
-            Transform::default(),
-            NotShadowCaster,
-            ChildOf(*camera),
-        ))
-        .id();
-    commands.spawn((
-        ViewHand,
-        Transform::from_xyz(0.0, -0.285, -0.01).with_rotation(Quat::from_rotation_x(-PI / 2.0)),
-        Visibility::default(),
-        NotShadowCaster,
-        ChildOf(arm),
-    ));
+    for side in 0..2 {
+        // `dress` gives them their shape.
+        let arm = commands
+            .spawn((
+                Life,
+                ViewArm(side),
+                Mesh3d::default(),
+                MeshMaterial3d(materials.people.clone()),
+                Transform::default(),
+                NotShadowCaster,
+                ChildOf(*camera),
+            ))
+            .id();
+        let hand = commands
+            .spawn((
+                ViewHand(side),
+                Mesh3d::default(),
+                MeshMaterial3d(materials.people.clone()),
+                Transform::default(),
+                NotShadowCaster,
+                ChildOf(arm),
+            ))
+            .id();
+        if side == 1 {
+            commands.spawn((
+                ViewItem,
+                Transform::from_translation(PALM),
+                Visibility::default(),
+                NotShadowCaster,
+                ChildOf(hand),
+            ));
+        }
+    }
     let (village, elder) = (story.village.clone(), story.elder.clone());
     story.note(format!(
         "I am {}. {} Now I own the clothes I'm wearing. The road ends at the sea, in a village called {village}. They say its elder, {elder}, is looking for someone who isn't afraid of the woods.",
@@ -228,25 +268,6 @@ fn begin(
         identity.background.describe()
     ));
     notices.push(format!("The road west leads to {village}"));
-}
-
-fn grab_cursor(
-    mouse: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mut controls: ResMut<Controls>,
-    mut cursor: Single<&mut CursorOptions>,
-) {
-    let capture = if keys.just_pressed(KeyCode::Escape) && controls.panel == Panel::None {
-        false
-    } else if mouse.just_pressed(MouseButton::Left) {
-        true
-    } else {
-        return;
-    };
-    if controls.captured != capture {
-        controls.captured = capture;
-        set_cursor(&mut cursor, capture);
-    }
 }
 
 pub fn set_cursor(cursor: &mut CursorOptions, captured: bool) {
@@ -268,7 +289,7 @@ fn toggle_view(
     controls: Res<Controls>,
     mut view: ResMut<View>,
     player: Single<Ref<Rig>, With<Player>>,
-    arm: Single<Entity, With<ViewArm>>,
+    arms: Query<Entity, With<ViewArm>>,
 ) {
     if controls.active() && keys.just_pressed(KeyCode::KeyV) {
         *view = match *view {
@@ -281,7 +302,9 @@ fn toggle_view(
             if visible { Visibility::Inherited } else { Visibility::Hidden }
         };
         commands.entity(player.body).insert(shown(*view == View::ThirdPerson));
-        commands.entity(*arm).insert(shown(*view == View::FirstPerson));
+        for arm in &arms {
+            commands.entity(arm).insert(shown(*view == View::FirstPerson));
+        }
     }
 }
 
@@ -303,6 +326,7 @@ fn steer(
     mouse: Res<ButtonInput<MouseButton>>,
     controls: Res<Controls>,
     inventory: Res<Inventory>,
+    buffs: Res<Buffs>,
 ) {
     character.wish = Vec3::ZERO;
     if !controls.active() {
@@ -312,11 +336,16 @@ fn steer(
     let wish =
         Vec3::new(axis(KeyCode::KeyD, KeyCode::KeyA), 0.0, axis(KeyCode::KeyS, KeyCode::KeyW));
     // Carrying too much slows you down.
-    let burden = 1.0 - 0.5 * terrain::smoothstep(60.0, 120.0, inventory.weight());
-    let speed = if keys.pressed(KeyCode::ShiftLeft) { RUN_SPEED } else { WALK_SPEED } * burden;
+    let burden = 1.0 - 0.5 * smoothstep(60.0, 120.0, inventory.weight());
+    let speed = if keys.pressed(KeyCode::ShiftLeft) { RUN_SPEED } else { WALK_SPEED }
+        * burden
+        * buffs.speed();
     character.wish = Quat::from_rotation_y(character.yaw) * wish.normalize_or_zero() * speed;
+    // Drawing a bow takes some care.
+    let slow = 1.0 - 0.5 * character.draw;
+    character.wish *= slow;
     character.jump = keys.pressed(KeyCode::Space);
-    if mouse.pressed(MouseButton::Left) {
+    if mouse.pressed(MouseButton::Left) && !character.seated {
         character.attack(inventory.weapon().seconds);
     }
 }
@@ -330,7 +359,7 @@ fn hold_equipped(inventory: Res<Inventory>, mut held: Single<&mut Held, With<Pla
 fn show_first_person_item(
     mut commands: Commands,
     held: Query<&Held, (With<Player>, Changed<Held>)>,
-    hand: Query<Entity, With<ViewHand>>,
+    hand: Query<Entity, With<ViewItem>>,
     models: Res<ItemModels>,
 ) {
     let (Ok(held), Ok(hand)) = (held.single(), hand.single()) else { return };
@@ -347,31 +376,53 @@ fn dress(
     bag: Res<Inventory>,
     identity: Res<Identity>,
     rig: Query<Ref<Rig>, With<Player>>,
+    mut arms: Query<(&mut Mesh3d, &ViewArm)>,
+    mut hands: Query<(&mut Mesh3d, &ViewHand), Without<ViewArm>>,
     mut shown: Local<Vec<Item>>,
 ) {
     let Ok(rig) = rig.single() else { return };
-    if rig.is_added() {
-        shown.clear();
-    }
-    if *shown == bag.worn {
+    if *shown == bag.worn && !rig.is_added() {
         return;
     }
     *shown = bag.worn.clone();
     let mut look = identity.look.clone();
-    look.helm = shown.contains(&Item::IronHelm);
-    if shown.contains(&Item::MailHauberk) {
+    for &worn in shown.iter() {
+        let Item::Clothes(garment) = worn else { continue };
+        match garment.cut {
+            Cut::Boots => {}
+            Cut::Hood => {
+                look.hair = Hair::Hood;
+                look.hood = Some(garment.color());
+            }
+            cut => {
+                // The hood they came with stays as it was.
+                look.hood = look.hood.or(Some(look.cloth));
+                look.cloth = garment.color();
+                look.outfit = Outfit::from(cut);
+            }
+        }
+    }
+    let has = |item| shown.iter().any(|worn| worn.plain() == item);
+    look.helm = has(Item::IronHelm);
+    if has(Item::MailHauberk) {
         look.outfit = Outfit::Mail;
-    } else if shown.contains(&Item::Gambeson) {
+    } else if has(Item::Gambeson) {
         look.outfit = Outfit::Leather;
     }
     people::redress(&mut commands, &mut meshes, &rig, &look);
+    let sides = [0, 1].map(|side| body::arm(&look, side).map(|mesh| meshes.add(mesh)));
+    for (mut mesh, arm) in &mut arms {
+        mesh.0 = sides[arm.0][0].clone();
+    }
+    for (mut mesh, hand) in &mut hands {
+        mesh.0 = sides[hand.0][1].clone();
+    }
 }
 
 #[allow(clippy::type_complexity)]
 fn place_camera(
     player: Single<(&Player, &Character, &Transform)>,
     mut camera: Single<&mut Transform, (With<Camera3d>, Without<Player>)>,
-    mut arm: Single<&mut Transform, (With<ViewArm>, Without<Camera3d>, Without<Player>)>,
     view: Res<View>,
     space: SpatialQuery,
 ) {
@@ -398,22 +449,61 @@ fn place_camera(
             .map_or(distance, |hit| hit.distance);
         camera.translation = eye + direction * free;
     }
+}
 
-    let blow = character.swing_amount();
+/// Moves the arms seen in first person. They do the same as those that others
+/// see, but closer to the eyes.
+#[allow(clippy::type_complexity)]
+fn place_arms(
+    player: Single<(&Character, &Held, &Rig), With<Player>>,
+    mut arms: Query<(&ViewArm, &mut Transform), (Without<ViewHand>, Without<ViewItem>)>,
+    mut hands: Query<(&ViewHand, &mut Transform), (Without<ViewArm>, Without<ViewItem>)>,
+    mut item: Query<&mut Transform, (With<ViewItem>, Without<ViewArm>, Without<ViewHand>)>,
+    mut last: Local<[(Option<Grip>, f32); 2]>,
+    time: Res<Time>,
+) {
+    let (character, held, rig) = *player;
+    let shoots = character.style.ammo().is_some();
+    let stance = match character.stance() {
+        Some(stance) => stance,
+        None if shoots => Stance::shooting(character.style, 0.0),
+        None => character.waiting(),
+    };
+    let busy = character.stance().is_some();
     let stride = character.stride();
     let bob = Vec3::new((stride * 0.5).sin() * 0.012, stride.sin().abs() * 0.012, 0.0);
-    let (up, down) = ((-blow).max(0.0), blow.max(0.0));
-    // The mesh hangs from the elbow, so tip it forward to reach into view.
-    arm.translation = Vec3::new(0.30, -0.36, -0.24)
-        + bob
-        + Vec3::new(0.02, 0.20, 0.08) * up
-        + Vec3::new(-0.17, 0.05, -0.17) * down;
-    arm.rotation = Quat::from_euler(
-        EulerRot::YXZ,
-        0.12 + 0.35 * down,
-        1.35 + 0.75 * up - 0.45 * down,
-        -0.05 + 0.45 * down,
-    );
+    let ease = 1.0 - (-12.0 * time.delta_secs()).exp();
+    // From the feet to the eyes, and into view.
+    let mut shift = -Vec3::Y * 1.64 + bob;
+    shift += if shoots {
+        let aim = smoothstep(0.0, 0.5, character.draw);
+        Vec3::new(0.16, -0.17, 0.10).lerp(Vec3::new(0.03, 0.02, 0.02), aim)
+    } else {
+        Vec3::new(0.02, 0.21, -0.14)
+    };
+    for side in 0..2 {
+        // Hands without anything to do stay out of the way.
+        let wanted = stance.hands[side].filter(|_| {
+            busy || side == 1 && held.0.is_some() || side == 0 && held.0.is_some() && !shoots
+        });
+        let (known, raised) = &mut last[side];
+        *raised += (if wanted.is_some() { 1.0 } else { 0.0 } - *raised) * ease;
+        *known = wanted.or(*known).or(stance.hands[side]);
+        let Some(mut grip) = *known else {
+            continue;
+        };
+        grip.at += shift - Vec3::new(0.0, 0.42, -0.10) * (1.0 - *raised);
+        let (arm, hand, held) = view_arm(&rig.bones, side, &grip);
+        for (_, mut at) in arms.iter_mut().filter(|a| a.0.0 == side) {
+            *at = arm;
+        }
+        for (_, mut at) in hands.iter_mut().filter(|h| h.0.0 == side) {
+            *at = hand;
+        }
+        if side == 1 {
+            item.iter_mut().for_each(|mut at| at.rotation = held);
+        }
+    }
 }
 
 fn feel_pain(
