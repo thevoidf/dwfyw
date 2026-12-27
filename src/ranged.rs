@@ -47,7 +47,8 @@ struct Missile {
     age: f32,
 }
 
-/// Draws the player's bow for as long as the button is held.
+/// Draws the player's bow for as long as the right button is held, and shoots
+/// when it is let go. A crossbow has to be loaded again before the next time.
 #[allow(clippy::too_many_arguments)]
 fn aim(
     player: Single<(Entity, &Player, &mut Character, &Transform)>,
@@ -71,10 +72,13 @@ fn aim(
         body.draw = 0.0;
         return;
     }
-    if mouse.just_pressed(MouseButton::Left) && bag.count(ammo) == 0 {
+    if mouse.just_pressed(MouseButton::Right) && bag.count(ammo) == 0 {
         notices.push(format!("You have no {}s", ammo.name().to_lowercase()));
     }
-    let held = mouse.pressed(MouseButton::Left) && bag.count(ammo) > 0;
+    if mouse.just_pressed(MouseButton::Left) && body.draw == 0.0 {
+        notices.push("Hold the right mouse button to aim, and let go to shoot");
+    }
+    let held = mouse.pressed(MouseButton::Right) && bag.count(ammo) > 0;
     let crossbow = weapon.style == Style::Crossbow;
     let before = body.draw;
     let mut share = None;
@@ -82,12 +86,11 @@ fn aim(
         // A crossbow is only raised. It has been drawn already.
         let seconds = if crossbow { 0.22 } else { weapon.seconds };
         body.draw = (before + dt / seconds).min(1.0);
-        if crossbow && body.draw >= 1.0 {
+    } else if !held && before > 0.0 {
+        if crossbow && before >= 1.0 {
             share = Some(1.0);
             *reload = weapon.seconds;
-        }
-    } else if !held && before > 0.0 {
-        if !crossbow && before > 0.25 {
+        } else if !crossbow && before > 0.25 {
             share = Some(before);
         }
         body.draw = 0.0;

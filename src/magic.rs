@@ -324,7 +324,6 @@ struct Bolt {
 #[allow(clippy::too_many_arguments)]
 fn cast(
     keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
     controls: Res<Controls>,
     bag: Res<Inventory>,
     mut magic: ResMut<Magic>,
@@ -345,7 +344,7 @@ fn cast(
     if keys.just_pressed(KeyCode::KeyR) {
         magic.chosen = (magic.chosen + 1) % magic.known.len();
     }
-    let wanted = mouse.just_pressed(MouseButton::Right) || keys.just_pressed(KeyCode::KeyQ);
+    let wanted = keys.just_pressed(KeyCode::KeyQ);
     let (me, player, mut body, at, mut health) = player.into_inner();
     let Some(spell) = magic.chosen().filter(|_| wanted && magic.wait <= 0.0 && !body.dead) else {
         return;

@@ -5,6 +5,7 @@ use crate::{
     Layer, Life, Screen,
     buildings::Buildings,
     comfort::Fireplace,
+    graphics::Graphics,
     interact::{Choppable, Loot, Mineable, Pickup},
     items::{Item, ItemModels, Station},
     magic::{School, Spell},
@@ -21,8 +22,8 @@ use avian3d::{math::*, prelude::*};
 use bevy::{
     camera::visibility::VisibilityRange,
     light::{
-        Atmosphere, CascadeShadowConfigBuilder, NotShadowCaster, NotShadowReceiver, SunDisk,
-        atmosphere::ScatteringMedium, light_consts::lux,
+        Atmosphere, NotShadowCaster, NotShadowReceiver, SunDisk, atmosphere::ScatteringMedium,
+        light_consts::lux,
     },
     prelude::*,
     tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
@@ -127,7 +128,11 @@ fn clear_life(mut commands: Commands, life: Query<Entity, With<Life>>, mut meado
     }
 }
 
-fn spawn_sky(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>) {
+fn spawn_sky(
+    mut commands: Commands,
+    mut media: ResMut<Assets<ScatteringMedium>>,
+    graphics: Res<Graphics>,
+) {
     // A planet this small has air this much denser, which puts a soft haze
     // between the trees at the distances that matter here.
     const SHRINK: f32 = 45.0;
@@ -139,13 +144,7 @@ fn spawn_sky(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>
     commands.spawn((
         DirectionalLight { illuminance: lux::RAW_SUNLIGHT, shadow_maps_enabled: true, ..default() },
         SunDisk::EARTH,
-        CascadeShadowConfigBuilder {
-            num_cascades: 2,
-            first_cascade_far_bound: 14.0,
-            maximum_distance: 60.0,
-            ..default()
-        }
-        .build(),
+        graphics.shadows(),
         Transform::from_xyz(0.75, 0.46, 0.55).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 }
@@ -214,7 +213,19 @@ fn spawn_sea(mut commands: Commands, materials: Res<Materials>, mut meshes: ResM
     ));
 }
 
-fn spawn_trees(mut commands: Commands, materials: Res<Materials>, models: Res<Models>) {
+/// The leaves of a tree as they look from close by, or from far away.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leaves {
+    Near,
+    Far,
+}
+
+fn spawn_trees(
+    mut commands: Commands,
+    materials: Res<Materials>,
+    models: Res<Models>,
+    graphics: Res<Graphics>,
+) {
     const SPACING: f32 = 5.4;
     let mut rng = Rng::new(7);
     let rows = (TALL as f32 / SPACING) as i32;
@@ -259,22 +270,12 @@ fn spawn_trees(mut commands: Commands, materials: Res<Materials>, models: Res<Mo
             if let Some(leaves) = &model.leaves {
                 let material =
                     if kind == TreeKind::Pine { &materials.needles } else { &materials.leaves };
-                let swap = 38.0..50.0;
-                let near = VisibilityRange {
-                    start_margin: 0.0..0.0,
-                    end_margin: swap.clone(),
-                    use_aabb: false,
-                };
-                let far = VisibilityRange {
-                    start_margin: swap,
-                    end_margin: 2000.0..2000.0,
-                    use_aabb: false,
-                };
-                for (mesh, range) in leaves.iter().zip([near, far]) {
+                for (mesh, kind) in leaves.iter().zip([Leaves::Near, Leaves::Far]) {
                     commands.spawn((
                         Mesh3d(mesh.clone()),
                         MeshMaterial3d(material.clone()),
-                        range,
+                        kind,
+                        graphics.leaves(kind),
                         ChildOf(tree),
                     ));
                 }
@@ -413,6 +414,8 @@ pub struct Meadow {
     patches: HashMap<IVec2, Patch>,
     /// Round places where somebody has cleared the ground.
     bare: Vec<(Vec2, f32)>,
+    /// How many tufts there are in a square.
+    tufts: usize,
 }
 
 #[derive(Default)]
@@ -447,20 +450,19 @@ impl Meadow {
     /// Grows a square anew, if it is there. The old grass stays until then.
     fn sow(&mut self, cell: IVec2) {
         if let Some(patch) = self.patches.get_mut(&cell) {
-            patch.growing = Some(sprout(cell, &self.bare));
+            patch.growing = Some(sprout(cell, &self.bare, self.tufts));
         }
     }
 }
 
-fn sprout(cell: IVec2, bare: &[(Vec2, f32)]) -> Task<Option<Mesh>> {
+fn sprout(cell: IVec2, bare: &[(Vec2, f32)], tufts: usize) -> Task<Option<Mesh>> {
     let middle = (cell.as_vec2() + 0.5) * PATCH;
     let near = |b: &&(Vec2, f32)| b.0.distance(middle) < b.1 + PATCH;
     let bare: Vec<(Vec2, f32)> = bare.iter().filter(near).copied().collect();
-    AsyncComputeTaskPool::get().spawn(async move { grass(cell, &bare) })
+    AsyncComputeTaskPool::get().spawn(async move { grass(cell, &bare, tufts) })
 }
 
 const PATCH: f32 = 12.0;
-const GRASS_REACH: f32 = 46.0;
 
 fn grow_grass(
     mut commands: Commands,
@@ -468,24 +470,33 @@ fn grow_grass(
     camera: Single<&Transform, With<Camera3d>>,
     materials: Res<Materials>,
     mut meshes: ResMut<Assets<Mesh>>,
+    graphics: Res<Graphics>,
 ) {
+    let (far, tufts) = graphics.grass();
+    if meadow.tufts != tufts {
+        // Starts over with more or less of it.
+        meadow.tufts = tufts;
+        for (_, patch) in meadow.patches.drain() {
+            patch.grown.into_iter().for_each(|old| commands.entity(old).despawn());
+        }
+    }
     let eye = camera.translation.xz();
     let center = |cell: IVec2| (cell.as_vec2() + 0.5) * PATCH;
     let here = (eye / PATCH).floor().as_ivec2();
-    let reach = (GRASS_REACH / PATCH) as i32 + 1;
+    let reach = (far / PATCH) as i32 + 1;
     for x in -reach..=reach {
         for z in -reach..=reach {
             let cell = here + IVec2::new(x, z);
-            let near = center(cell).distance(eye) < GRASS_REACH + PATCH;
+            let near = center(cell).distance(eye) < far + PATCH;
             if near && !meadow.patches.contains_key(&cell) {
-                let growing = Some(sprout(cell, &meadow.bare));
+                let growing = Some(sprout(cell, &meadow.bare, meadow.tufts));
                 meadow.patches.insert(cell, Patch { growing, grown: None });
             }
         }
     }
     meadow.patches.retain(|&cell, patch| {
         let p = center(cell);
-        if p.distance(eye) > GRASS_REACH + PATCH * 3.0 {
+        if p.distance(eye) > far + PATCH * 3.0 {
             if let Some(entity) = patch.grown {
                 commands.entity(entity).despawn();
             }
@@ -508,7 +519,7 @@ fn grow_grass(
                         NotShadowCaster,
                         VisibilityRange {
                             start_margin: 0.0..0.0,
-                            end_margin: 32.0..GRASS_REACH,
+                            end_margin: far * 0.7..far,
                             use_aabb: false,
                         },
                     ))
@@ -520,12 +531,12 @@ fn grow_grass(
 }
 
 /// One square of grass, always the same for the same place.
-fn grass(cell: IVec2, bare: &[(Vec2, f32)]) -> Option<Mesh> {
+fn grass(cell: IVec2, bare: &[(Vec2, f32)], tufts: usize) -> Option<Mesh> {
     let mut rng = Rng::new(((cell.x as u64) << 32) ^ (cell.y as u32 as u64) ^ 0x6A55);
     let corner = cell.as_vec2() * PATCH;
     let middle = on_ground(corner.x + PATCH / 2.0, corner.y + PATCH / 2.0);
     let mut mesh = MeshBuilder::default();
-    for _ in 0..1700 {
+    for _ in 0..tufts {
         let (x, z) = (corner.x + rng.unit() * PATCH, corner.y + rng.unit() * PATCH);
         let grassy = terrain::grassy(x, z);
         if rng.unit() > grassy || indoors(x, z) {

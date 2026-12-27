@@ -523,7 +523,8 @@ impl Item {
             MorningStar => (24.0, 0, 0, 0.70),
             Spear => (17.0, 0, 0, 0.58),
             Bow => (24.0, 0, 0, 0.80),
-            Crossbow => (38.0, 0, 0, 2.40),
+            // Shoots at once, and then takes a little longer than a bow to be ready.
+            Crossbow => (38.0, 0, 0, 1.50),
             _ => return None,
         };
         let (style, reach) = match self {

@@ -7,6 +7,7 @@ mod comfort;
 mod craft;
 mod dialogue;
 mod events;
+mod graphics;
 mod hud;
 mod interact;
 mod items;
@@ -99,6 +100,7 @@ fn main() -> AppExit {
             places::plugin,
             beast::plugin,
             boat::plugin,
+            graphics::plugin,
         ));
 
     if let Some((dir, scenario, show)) = playtest {

@@ -9,12 +9,13 @@ use crate::{
     comfort::{Fireplace, Sleep, Use, near_station},
     craft::{Plot, Trade, Trades},
     dialogue::{Choice as Say, Talk},
+    graphics::Graphics,
     interact::{
         Ailments, Choppable, Harm, Health, InteractSystems, Loot, Looting, Mineable, Pickup, Target,
     },
     items::{Inventory, Item, ItemModels, RECIPES, Recipe, Station},
     magic::{Magic, Spell},
-    menu::{Choice, Creation, FRONT, KEYS, PAUSED, Page},
+    menu::{Choice, Creation, FRONT, KEYS, PAUSED, Page, SETTINGS},
     npc::{Mind, Npc, Wardrobe},
     people::{Character, HEIGHT, Held},
     player::{Controls, Notices, Pain, Panel, Player},
@@ -645,6 +646,7 @@ fn show_board(
     looting: Res<Looting>,
     loot: Query<(&Loot, &Name, Option<&Owned>, Option<&Wardrobe>, Option<&Held>)>,
     magic: Res<Magic>,
+    graphics: Res<Graphics>,
     mut old: Local<Vec<Line>>,
 ) {
     let mut lines = Vec::new();
@@ -671,9 +673,26 @@ fn show_board(
             lines.push(line("Up/Down and Enter, or the mouse", 14.0, FADED));
         }
         (Screen::Menu | Screen::Playing, _)
+            if creation.page == Page::Settings && (paused || *screen.get() == Screen::Menu) =>
+        {
+            lines.push(line("SETTINGS", 40.0, BRIGHT));
+            let rows = SETTINGS.map(|name| {
+                let value = match name {
+                    "Graphics" => format!("<  {:?}  >", *graphics),
+                    _ => String::new(),
+                };
+                (name.to_string(), value, true)
+            });
+            let rows = clickable(list(rows.into(), creation.setting, SETTINGS.len()));
+            lines.extend(rows.map(|row| Line { size: 27.0, ..row }));
+            let about = if creation.setting == 1 { graphics.about() } else { " " };
+            lines.push(line(about, 15.0, PALE));
+            lines.push(line("Up/Down choose   Left/Right change   Esc back", 14.0, FADED));
+        }
+        (Screen::Menu | Screen::Playing, _)
             if creation.page == Page::Keys && (paused || *screen.get() == Screen::Menu) =>
         {
-            lines.push(line("KEYBINDINGS", 27.0, PALE));
+            lines.push(line("CONTROLS", 27.0, PALE));
             lines.extend(
                 KEYS.map(|(key, what)| Line { right: what.into(), ..line(key, 17.0, PALE) }),
             );

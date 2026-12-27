@@ -329,6 +329,7 @@ fn steer(
     buffs: Res<Buffs>,
 ) {
     character.wish = Vec3::ZERO;
+    character.blocking = false;
     if !controls.active() {
         return;
     }
@@ -344,6 +345,12 @@ fn steer(
     // Drawing a bow takes some care.
     let slow = 1.0 - 0.5 * character.draw;
     character.wish *= slow;
+    // The right button draws a bow, and raises everything else to stop blows.
+    let shoots = character.style.ammo().is_some();
+    character.blocking = mouse.pressed(MouseButton::Right) && !shoots && !character.seated;
+    if character.blocking {
+        character.wish = character.wish.clamp_length_max(WALK_SPEED * 0.6);
+    }
     character.jump = keys.pressed(KeyCode::Space);
     if mouse.pressed(MouseButton::Left) && !character.seated {
         character.attack(inventory.weapon().seconds);
@@ -508,14 +515,16 @@ fn place_arms(
 
 fn feel_pain(
     mut hurt: MessageReader<Hurt>,
-    player: Query<Entity, With<Player>>,
+    player: Query<(Entity, &Character, &Transform), With<Player>>,
+    others: Query<&Transform>,
     mut pain: ResMut<Pain>,
     time: Res<Time>,
 ) {
     pain.0 = (pain.0 - time.delta_secs() * 1.6).max(0.0);
     for h in hurt.read() {
-        if player.contains(h.target) {
-            pain.0 = 1.0;
+        if let Ok((_, body, at)) = player.get(h.target) {
+            let from = others.get(h.by).ok().map(|by| by.translation);
+            pain.0 = pain.0.max(1.0 - h.stopped(body, at.translation, from));
         }
     }
 }

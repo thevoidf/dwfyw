@@ -39,6 +39,7 @@ pub fn plugin(app: &mut App) {
         .add_message::<Hurt>()
         .add_message::<Afflict>()
         .add_message::<Died>()
+        .add_message::<Blocked>()
         .add_message::<Burst>()
         .add_systems(
             Update,
@@ -106,6 +107,24 @@ impl Hurt {
     pub fn new(target: Entity, by: Entity, amount: f32) -> Self {
         Self { target, by, amount, kind: Harm::Blow, push: 3.0, power: None, lingering: false }
     }
+
+    /// The share that is stopped by someone at `at` who holds up a weapon. It
+    /// only helps against blows and arrows, and only from ahead.
+    pub fn stopped(&self, body: &Character, at: Vec3, from: Option<Vec3>) -> f32 {
+        let Some(from) = from.filter(|_| self.kind == Harm::Blow && !self.lingering) else {
+            return 0.0;
+        };
+        let way = (from - at).with_y(0.0).normalize_or_zero();
+        if way.dot(body.forward()) > 0.4 { body.stops() } else { 0.0 }
+    }
+}
+
+/// Someone stopped most of a blow.
+#[derive(Message)]
+pub struct Blocked {
+    pub who: Entity,
+    /// With something harder than their arms.
+    pub armed: bool,
 }
 
 /// Starts something that goes on hurting for a while.
@@ -497,6 +516,7 @@ fn apply_damage(
     mut died: MessageWriter<Died>,
     mut afflict: MessageWriter<Afflict>,
     mut bursts: MessageWriter<Burst>,
+    mut blocked: MessageWriter<Blocked>,
     mut people: Query<(
         &mut Health,
         &mut Character,
@@ -504,6 +524,7 @@ fn apply_damage(
         &Transform,
         Has<Player>,
         Option<&Npc>,
+        &Held,
     )>,
     bag: Res<Inventory>,
     buffs: Res<Buffs>,
@@ -511,10 +532,11 @@ fn apply_damage(
     let mut all: Vec<Hurt> = hurt.read().copied().collect();
     let mut next = 0;
     while next < all.len() {
-        let Hurt { target, by, amount, kind, push, power, lingering } = all[next];
+        let hit = all[next];
+        let Hurt { target, by, amount, kind, push, power, lingering } = hit;
         next += 1;
         let from = people.get(by).map(|p| p.3.translation).ok();
-        let Ok((mut health, mut character, mut velocity, at, is_player, npc)) =
+        let Ok((mut health, mut character, mut velocity, at, is_player, npc, held)) =
             people.get_mut(target)
         else {
             continue;
@@ -538,11 +560,16 @@ fn apply_damage(
             Harm::Blow if blessed => 2.0,
             Harm::Blow => 1.0,
         };
-        let done = amount * (1.0 - taken) * weakness;
+        let stopped = hit.stopped(&character, at.translation, from);
+        if stopped > 0.0 {
+            blocked.write(Blocked { who: target, armed: held.0.is_some() });
+        }
+        let done = amount * (1.0 - taken) * weakness * (1.0 - stopped);
         health.now -= done;
         character.seated = false;
         if let Some(from) = from {
             let push = if power == Some(Power::Staggering) { push.max(9.0) } else { push };
+            let push = push * (1.0 - stopped);
             velocity.0 += (at.translation - from).with_y(0.0).normalize_or_zero() * push;
             if push > 8.0 {
                 character.grounded = false;
@@ -556,7 +583,8 @@ fn apply_damage(
                 _ if undead => Vec3::new(0.05, 0.05, 0.03),
                 _ => BLOOD,
             };
-            bursts.write(Burst { at: at.translation + Vec3::Y * 0.35, away, color, count: 9 });
+            let count = if stopped > 0.0 { 2 } else { 9 };
+            bursts.write(Burst { at: at.translation + Vec3::Y * 0.35, away, color, count });
         }
         let after = match power {
             Some(Power::Burning) => Some((Harm::Fire, 4.0, 3.0)),
@@ -564,7 +592,8 @@ fn apply_damage(
             Some(Power::Bleeding) if !undead => Some((Harm::Blow, 3.5, 4.0)),
             _ => None,
         };
-        if let Some((kind, per_second, seconds)) = after {
+        // What is on a blade does nothing unless it gets to someone.
+        if let Some((kind, per_second, seconds)) = after.filter(|_| stopped == 0.0) {
             afflict.write(Afflict { target, by, kind, per_second, seconds });
         }
         if health.now <= 0.0 {

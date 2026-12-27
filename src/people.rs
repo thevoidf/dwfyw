@@ -33,6 +33,8 @@ const STEP_HEIGHT: f32 = 0.34;
 const FAR: [f32; LEVELS - 1] = [11.0, 32.0];
 /// Seconds that someone keeps their weapon up after a blow.
 const ALERT: f32 = 2.5;
+/// Seconds it takes to raise a weapon against a blow.
+const GUARD: f32 = 0.14;
 
 pub fn plugin(app: &mut App) {
     app.add_message::<Strike>()
@@ -91,6 +93,10 @@ pub struct Character {
     pub style: Style,
     /// How far a bow is drawn, 0..1.
     pub draw: f32,
+    /// Wants to stop blows with whatever they hold.
+    pub blocking: bool,
+    /// How far they have raised it to do that, 0..1.
+    guard: f32,
     /// Sitting on something. They don't walk or fall then.
     pub seated: bool,
     /// Walks with stiff arms, as the dead do.
@@ -114,6 +120,12 @@ impl Character {
     /// How far their blow has come, 0..1.
     pub fn swing(&self) -> Option<f32> {
         self.swing.map(|(at, total)| at / total)
+    }
+
+    /// The share of a blow from ahead that doesn't get through.
+    pub fn stops(&self) -> f32 {
+        let up = self.guard > 0.5 && !self.swinging() && self.gesture <= 0.0 && !self.dead;
+        if up && self.style.ammo().is_none() { self.fighting.stops() } else { 0.0 }
     }
 
     /// How many blows there were before this one.
@@ -150,9 +162,15 @@ impl Character {
             Some(Stance::casting())
         } else if self.draw > 0.0 {
             Some(Stance::shooting(self.style, self.draw))
-        } else if self.swinging() || self.alert > 0.0 && self.style.ammo().is_none() {
+        } else if self.swinging()
+            || (self.alert > 0.0 || self.guard > 0.0) && self.style.ammo().is_none()
+        {
             let t = self.swing.map(|(at, total)| at / total);
-            Some(Stance::new(self.fighting, self.blow, t))
+            let mut stance = Stance::new(self.fighting, self.blow, t);
+            if !self.swinging() {
+                stance.raise(self.fighting, self.guard);
+            }
+            Some(stance)
         } else {
             None
         }
@@ -397,6 +415,7 @@ fn show_held(
         character.fighting = Fighting::with(held.0, character.undead);
         character.swing = None;
         character.alert = 0.0;
+        character.guard = 0.0;
         let mut hand = commands.entity(rig.hand);
         match held.0 {
             Some(item) => hand.insert(models.get(item)),
@@ -602,6 +621,8 @@ fn animate(
         }
         person.gesture = (person.gesture - dt).max(0.0);
         person.alert = (person.alert - dt).max(0.0);
+        let raise = if person.blocking && !person.swinging() { dt } else { -dt };
+        person.guard = (person.guard + raise / GUARD).clamp(0.0, 1.0);
 
         // Whoever is out of sight or far away doesn't need as much care.
         let mut dt = dt;

@@ -407,6 +407,28 @@ impl Fighting {
         (0.0, at, blade, edge, [-0.18, 0.05, 0.25])
     }
 
+    /// Where the weapon, or a fist, is held to stop a blow.
+    fn guard(self) -> Key {
+        let (at, blade, edge) = match self {
+            Self::Fists | Self::Claws => ([0.13, 1.42, -0.42], [-0.4, 0.9, 0.0], [0.0, 0.2, -1.0]),
+            Self::Knife => ([0.14, 1.38, -0.42], [-0.80, 0.60, -0.10], [0.0, 0.1, -1.0]),
+            Self::Swing => ([0.20, 1.32, -0.44], [-0.85, 0.50, -0.15], [0.0, 0.2, -1.0]),
+            Self::Great => ([0.12, 1.24, -0.42], [-0.60, 0.80, -0.10], [0.0, 0.1, -1.0]),
+            Self::Thrust => ([0.20, 1.20, -0.40], [-0.60, 0.80, -0.10], [0.0, 0.1, -1.0]),
+        };
+        (0.0, at, blade, edge, [-0.10, 0.02, 0.45])
+    }
+
+    /// The share of a blow that this stops. Bare hands aren't much use.
+    pub fn stops(self) -> f32 {
+        match self {
+            Self::Fists | Self::Claws => 0.4,
+            Self::Knife => 0.5,
+            Self::Swing | Self::Thrust => 0.7,
+            Self::Great => 0.8,
+        }
+    }
+
     fn other(self) -> Other {
         match self {
             Self::Great => HAFT,
@@ -491,6 +513,32 @@ impl Stance {
         };
         let twist = if left { -body.x } else { body.x };
         Self { hands, twist, lean: body.y, step: if left { -body.z } else { body.z } }
+    }
+
+    /// Moves the weapon from where it waits to where it stops blows. `far` is
+    /// how much of the way, 0..1.
+    pub fn raise(&mut self, fighting: Fighting, far: f32) {
+        let far = smoothstep(0.0, 1.0, far);
+        if far == 0.0 {
+            return;
+        }
+        let (_, at, blade, edge, [twist, lean, step]) = fighting.guard();
+        let guard = Grip { at: at.into(), blade: blade.into(), edge: edge.into() };
+        let left = match fighting.other() {
+            Other::Free => None,
+            Other::Shares(along) => Some(guard.along(along)),
+            Other::Guards | Other::Joins => Some(guard.mirrored()),
+        };
+        for (hand, goal) in self.hands.iter_mut().zip([left, Some(guard)]) {
+            if let (Some(hand), Some(goal)) = (hand, goal) {
+                hand.at = hand.at.lerp(goal.at, far);
+                hand.blade = hand.blade.normalize().lerp(goal.blade.normalize(), far);
+                hand.edge = hand.edge.normalize().lerp(goal.edge.normalize(), far);
+            }
+        }
+        self.twist = self.twist.lerp(twist, far);
+        self.lean = self.lean.lerp(lean, far);
+        self.step = self.step.lerp(step, far);
     }
 
     /// Drawing a bow or aiming a crossbow.
@@ -697,6 +745,30 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_raised_weapon_is_between_the_eyes_and_the_foe() {
+        let bones = Skeleton::new(&Look::plain(Outfit::Tunic));
+        for fighting in Fighting::ALL {
+            for i in 0..=10 {
+                let mut stance = Stance::new(fighting, 0, None);
+                stance.raise(fighting, i as f32 / 10.0);
+                let mut pose = Pose::default();
+                stance.apply(&mut pose, &bones, 1.0);
+                assert!(pose.turn.iter().all(|q| q.is_normalized()), "{fighting:?}");
+                for side in 0..2 {
+                    let Some(grip) = stance.hands[side] else { continue };
+                    let off = hand_of(&pose, &bones, side).distance(grip.at + pose.shift);
+                    assert!(off < 0.16, "{fighting:?} at {i}: hand {side} off by {off}");
+                }
+            }
+            let mut stance = Stance::new(fighting, 0, None);
+            stance.raise(fighting, 1.0);
+            let right = stance.hands[1].unwrap();
+            assert!(right.at.z < -0.3 && right.at.y > 1.15, "{fighting:?} at {}", right.at);
+            assert!(fighting.stops() > 0.0 && fighting.stops() < 1.0);
         }
     }
 

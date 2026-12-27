@@ -14,6 +14,7 @@ use crate::{
     craft::{Plot, Trade, Trades},
     dialogue::{Choice, Talk},
     events::{Director, Event},
+    graphics::Graphics,
     hud::on_tab,
     interact::{Choppable, Health, Lit, Loot, Mineable, Pickup, Target},
     items::{Crop, Cut, Garment, Inventory, Item, RECIPES, Slot},
@@ -100,9 +101,10 @@ pub fn plugin(dir: PathBuf, scenario: &str, show: bool) -> impl Plugin {
         "island" => island(&mut script),
         "hunt" => hunt(&mut script),
         "views" => views(&mut script),
+        "graphics" => graphics(&mut script),
         _ => panic!("unknown scenario {scenario}"),
     }
-    let full = scenario == "views";
+    let full = matches!(scenario, "views" | "graphics");
     let steps = std::sync::Mutex::new(Some(script.0));
     move |app: &mut App| {
         std::fs::create_dir_all(&dir).expect("can't create the screenshot folder");
@@ -163,6 +165,7 @@ struct Lore<'w, 's> {
     voyage: Res<'w, Voyage>,
     boat: Query<'w, 's, (&'static GlobalTransform, &'static Boat)>,
     lit: Query<'w, 's, &'static Pickup, With<Lit>>,
+    graphics: ResMut<'w, Graphics>,
 }
 
 /// What a script can see and touch.
@@ -610,8 +613,13 @@ fn create_character(s: &mut Script) {
     s.type_key(KeyCode::ArrowDown, Key::ArrowDown, None);
     s.type_key(KeyCode::Enter, Key::Enter, None);
     s.wait(0.3);
+    s.shot("0-settings");
+    s.once(|h| h.check(h.creation.page == Page::Settings, "the menu shows the settings"));
+    s.type_key(KeyCode::Enter, Key::Enter, None);
+    s.wait(0.3);
     s.shot("0-keys");
-    s.once(|h| h.check(h.creation.page == Page::Keys, "the menu shows the keybindings"));
+    s.once(|h| h.check(h.creation.page == Page::Keys, "they show the keybindings"));
+    s.type_key(KeyCode::Escape, Key::Escape, None);
     s.type_key(KeyCode::Escape, Key::Escape, None);
     s.wait(0.3);
     // Start with the mouse.
@@ -943,9 +951,21 @@ fn potions(s: &mut Script) {
     });
     s.tap(KeyCode::ArrowDown);
     s.tap(KeyCode::Enter);
+    s.tap(KeyCode::Enter);
     s.wait(0.2);
     s.shot("12-paused-keys");
     s.once(|h| h.check(h.creation.page == Page::Keys, "it shows the keybindings"));
+    s.tap(KeyCode::Escape);
+    s.tap(KeyCode::ArrowDown);
+    s.tap(KeyCode::ArrowLeft);
+    s.wait(0.2);
+    s.shot("12-paused-settings");
+    s.once(|h| {
+        let ok = h.creation.page == Page::Settings && *h.lore.graphics == Graphics::Medium;
+        h.check(ok, "turned the graphics down");
+    });
+    s.click(1);
+    s.once(|h| h.check(*h.lore.graphics == Graphics::High, "clicked to turn them up again"));
     s.tap(KeyCode::Escape);
     s.once(|h| {
         let ok = !h.controls.captured && h.creation.page == Page::Front;
@@ -1136,9 +1156,9 @@ fn arms(s: &mut Script) {
             seen |= before.is_some_and(|b| health < b - 20.0);
             h.aim(at + Vec3::Y * 0.2);
         }
-        h.mouse.release(MouseButton::Right);
+        h.keys.release(KeyCode::KeyQ);
         if t > shots as f32 * 0.8 + 0.3 {
-            h.mouse.press(MouseButton::Right);
+            h.keys.press(KeyCode::KeyQ);
             shots += 1;
             if shots == 1 {
                 let path = h.test.dir.join("5-fire.png");
@@ -1150,7 +1170,7 @@ fn arms(s: &mut Script) {
         }
         let done = seen || foe.is_none() || t > 8.0;
         if done {
-            h.mouse.release(MouseButton::Right);
+            h.keys.release(KeyCode::KeyQ);
             let power = h.lore.magic.power;
             h.check(seen, format!("fire burns, and {power:.0} power is left"));
         }
@@ -1189,9 +1209,9 @@ fn arms(s: &mut Script) {
         h.aim(at + Vec3::Y * 0.15);
         // Draw for a second, then let go.
         if t % 1.6 < 1.2 {
-            h.mouse.press(MouseButton::Left);
+            h.mouse.press(MouseButton::Right);
         } else {
-            h.mouse.release(MouseButton::Left);
+            h.mouse.release(MouseButton::Right);
         }
         if h.test.row != 99 && t > 1.0 {
             h.test.row = 99;
@@ -1200,7 +1220,7 @@ fn arms(s: &mut Script) {
         }
         let hit = health < full - 8.0;
         if hit || t > 12.0 {
-            h.mouse.release(MouseButton::Left);
+            h.mouse.release(MouseButton::Right);
             let left = h.bag.count(Item::Arrow);
             h.check(hit && left < 20, format!("hit with an arrow, {left} are left"));
         }
@@ -1393,6 +1413,46 @@ fn fight(s: &mut Script) {
     });
     s.wait(0.1);
     s.once(|h| DIGITS.iter().for_each(|&d| h.keys.release(d)));
+    // Take some blows on the sword first.
+    let (mut before, mut blocks, mut worst, mut most) = (100.0, 0, 0.0f32, 0.0f32);
+    s.until(move |h, t| {
+        let here = h.at();
+        let foe = h
+            .npcs
+            .iter()
+            .filter(|n| n.1.foe.is_some() && !n.4.dead && npc::is_passing(n.1.group))
+            .map(|n| n.2.translation)
+            .min_by(|a, b| a.distance(here).total_cmp(&b.distance(here)));
+        if let Some(at) = foe {
+            h.aim(at + Vec3::Y * 0.3);
+        }
+        h.mouse.press(MouseButton::Right);
+        let health = h.player.single().unwrap().4.now;
+        let heard = h.lore.heard.blocks;
+        // Only frames with a single blow can be told apart.
+        if heard == blocks + 1 {
+            worst = worst.max(before - health);
+        } else if heard == blocks {
+            most = most.max(before - health);
+        }
+        if heard > blocks && blocks == 0 {
+            let path = h.test.dir.join("2-block.png");
+            h.commands.spawn(h.test.screenshot()).observe(save_to_disk(path)).observe(not_black);
+        }
+        blocks = heard;
+        h.player.single_mut().unwrap().4.now = 100.0;
+        before = 100.0;
+        let done = blocks >= 4 || t > 20.0;
+        if done {
+            h.mouse.release(MouseButton::Right);
+            h.check(blocks >= 4, format!("blocked {blocks} blows"));
+            h.check(
+                worst > 0.0 && worst < 7.0,
+                format!("they took {worst:.1} at most, others {most:.1}"),
+            );
+        }
+        done
+    });
     let mut wounded = false;
     let mut pictured = false;
     s.until(move |h, t| {
@@ -1791,10 +1851,10 @@ fn faith(s: &mut Script) {
         h.player.single_mut().unwrap().4.now = 40.0;
     });
     s.wait(0.2);
-    s.once(|h| h.mouse.press(MouseButton::Right));
+    s.once(|h| h.keys.press(KeyCode::KeyQ));
     s.wait(0.1);
     s.once(|h| {
-        h.mouse.release(MouseButton::Right);
+        h.keys.release(KeyCode::KeyQ);
         let now = h.player.single().unwrap().4.now;
         h.check(now > 60.0, format!("healed from 40 to {now:.0}"));
         h.player.single_mut().unwrap().4.now = 100.0;
@@ -1887,11 +1947,26 @@ fn looks(s: &mut Script) {
         });
         s.wait(0.4);
         for (i, name) in names.into_iter().enumerate() {
-            s.once(|h| h.mouse.press(MouseButton::Left));
-            s.wait(if item == Item::Bow { 0.9 } else { 0.25 + 0.12 * i as f32 });
+            let shoots = item.weapon().is_some_and(|w| w.style.ammo().is_some());
+            let button = if shoots { MouseButton::Right } else { MouseButton::Left };
+            s.once(move |h| {
+                h.test.count = h.bag.count(Item::Arrow) + h.bag.count(Item::Quarrel);
+                h.mouse.press(button);
+            });
+            s.wait(if shoots { 0.9 } else { 0.25 + 0.12 * i as f32 });
             s.shot(name);
-            s.once(|h| h.mouse.release(MouseButton::Left));
-            s.wait(1.0);
+            s.once(move |h| {
+                let left = h.bag.count(Item::Arrow) + h.bag.count(Item::Quarrel);
+                h.check(left == h.test.count, "nothing is shot while the button is held");
+                h.mouse.release(button);
+            });
+            s.wait(0.1);
+            s.once(move |h| {
+                let left = h.bag.count(Item::Arrow) + h.bag.count(Item::Quarrel);
+                let shot = h.test.count - left;
+                h.check(shot == shoots as u32, format!("{} shot {shot}", item.name()));
+            });
+            s.wait(if item == Item::Crossbow { 1.6 } else { 0.9 });
             s.tap(KeyCode::KeyV);
             s.wait(0.4);
         }
@@ -1978,6 +2053,15 @@ fn moves(s: &mut Script) {
         }
         s.wait(1.6);
     }
+    s.until(|h, t| {
+        let (here, at) = (h.at(), h.subject_at().unwrap());
+        let mut guard = h.npcs.get_mut(h.test.subject.unwrap()).unwrap().4;
+        guard.face(here - at);
+        guard.blocking = true;
+        t > 0.8
+    });
+    s.shot("4-block");
+    s.once(|h| h.npcs.get_mut(h.test.subject.unwrap()).unwrap().4.blocking = false);
     // The same through the player's own eyes.
     s.once(|h| {
         h.bag.add(Item::IronSword, 1);
@@ -2010,6 +2094,35 @@ fn moves(s: &mut Script) {
         }
         s.wait(1.8);
     }
+    // Stopping blows, from the inside and from behind.
+    for (item, names) in [
+        (None, ["9-block-fists", "9-block-fists-behind"]),
+        (Some(Item::IronSword), ["9-block-sword", "9-block-sword-behind"]),
+        (Some(Item::Longsword), ["9-block-great", "9-block-great-behind"]),
+        (Some(Item::Spear), ["9-block-spear", "9-block-spear-behind"]),
+    ] {
+        s.once(move |h| {
+            h.bag.add(Item::Spear, 1);
+            h.bag.equipped = item;
+            h.mouse.press(MouseButton::Right);
+        });
+        for name in names {
+            s.wait(0.6);
+            s.once(move |h| {
+                let up = h.player.single().unwrap().1.stops();
+                h.check(up > 0.0, format!("{item:?} stops {:.0}%", up * 100.0));
+            });
+            s.shot(name);
+            s.tap(KeyCode::KeyV);
+        }
+        s.once(|h| h.mouse.release(MouseButton::Right));
+        s.wait(0.4);
+        s.once(|h| {
+            let down = h.player.single().unwrap().1.stops() == 0.0;
+            h.check(down, "and nothing once it is lowered");
+        });
+    }
+    s.once(|h| h.bag.equipped = None);
     s.tap(KeyCode::KeyV);
     s.once(|h| h.keys.press(KeyCode::KeyW));
     s.wait(1.0);
@@ -2756,6 +2869,32 @@ fn views(s: &mut Script) {
         });
         s.once(move |h| time_it(h, name));
         s.shot(name);
+    }
+}
+
+/// The same views with every graphics setting, and how fast they are.
+fn graphics(s: &mut Script) {
+    let at = |x: f32, z: f32| on_ground(x, z) + Vec3::Y * 1.7;
+    let views = [
+        ("forest", at(-100.0, 34.0), at(-80.0, 40.0)),
+        ("street", at(158.0, 0.0), at(190.0, 0.0) + Vec3::Y * 2.0),
+        ("hilltop", at(-400.0, 0.0), at(-345.0, 20.0)),
+    ];
+    // Back to the best at the end, which must look as it did.
+    for (i, level) in
+        [Graphics::High, Graphics::Medium, Graphics::Low, Graphics::High].into_iter().enumerate()
+    {
+        s.once(move |h| *h.lore.graphics = level);
+        for (name, from, to) in views {
+            let name: &'static str = format!("{i}-{level:?}-{name}").to_lowercase().leak();
+            s.once(move |h| h.put(from - Vec3::Y * 1.7));
+            s.until(move |h, t| {
+                h.aim(to);
+                t > 2.5
+            });
+            s.once(move |h| time_it(h, name));
+            s.shot(name);
+        }
     }
 }
 

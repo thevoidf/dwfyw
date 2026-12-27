@@ -2,6 +2,7 @@
 
 use crate::{
     Life, Screen,
+    graphics::Graphics,
     people::{self, CLOTHS, HAIR_COLORS, Hair, Look, Outfit, SKINS},
     player::{Controls, Identity, Panel, set_cursor},
     story::{Background, Story},
@@ -45,23 +46,37 @@ pub struct Seed(pub Option<u64>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
-    /// Start, keybindings or quit.
+    /// Start, settings or quit.
     Front,
+    Settings,
+    /// All keybindings.
     Keys,
     Character,
 }
 
-pub const FRONT: [&str; 3] = ["Start", "Keybindings", "Quit"];
+pub const FRONT: [&str; 3] = ["Start", "Settings", "Quit"];
 /// The same page while playing.
-pub const PAUSED: [&str; 3] = ["Resume", "Keybindings", "Quit"];
+pub const PAUSED: [&str; 3] = ["Resume", "Settings", "Quit"];
+pub const SETTINGS: [&str; 3] = ["Controls", "Graphics", "Back"];
 
-pub const KEYS: [(&str, &str); 16] = [
+/// What someone wants after using a menu, unless the menu has dealt with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    /// Start, or go on.
+    Go,
+    Quit,
+    /// Better or worse graphics.
+    Graphics(i32),
+}
+
+pub const KEYS: [(&str, &str); 17] = [
     ("Tab", "Belongings, magic and quest journal"),
     ("W A S D", "Move, steer a boat, choose in windows"),
-    ("Shift", "Run"),
+    ("Left Shift", "Run"),
     ("Space", "Jump"),
-    ("Left click", "Strike. Hold to draw a bow"),
-    ("Right click or Q", "Cast the active spell"),
+    ("Left click", "Attack"),
+    ("Right click", "Block. Hold to draw a bow, let go to shoot"),
+    ("Q", "Cast the active spell"),
     ("R", "Next spell"),
     ("E", "Talk, take, use, search"),
     ("F", "Take all from a chest or a body"),
@@ -103,6 +118,8 @@ pub struct Creation {
     pub page: Page,
     /// The chosen row of the front page.
     pub front: usize,
+    /// The same for the settings.
+    pub setting: usize,
     pub row: usize,
     name: String,
     /// Picks for body, background, skin, hair, hair colour, beard and clothes.
@@ -119,6 +136,7 @@ impl Creation {
         Self {
             page: Page::Front,
             front: 0,
+            setting: 0,
             row: 0,
             name: String::new(),
             picks: COUNTS.map(|count| rng.index(count)),
@@ -150,24 +168,42 @@ impl Creation {
         }
     }
 
-    /// Handles a key on the front page and the keybindings. Returns the row that
-    /// was chosen, unless this has dealt with it.
-    fn navigate(&mut self, key: &Key) -> Option<usize> {
+    /// Handles a key on every page but the character screen.
+    fn navigate(&mut self, key: &Key) -> Option<Act> {
         match (self.page, key) {
             (Page::Front, Key::ArrowDown | Key::Tab) => self.front = (self.front + 1) % 3,
             (Page::Front, Key::ArrowUp) => self.front = (self.front + 2) % 3,
-            (Page::Front, Key::Enter) if self.front == 1 => self.page = Page::Keys,
-            (Page::Front, Key::Enter) => return Some(self.front),
-            (Page::Keys, Key::Enter | Key::Escape) => self.page = Page::Front,
+            (Page::Front, Key::Enter) => match self.front {
+                0 => return Some(Act::Go),
+                1 => (self.page, self.setting) = (Page::Settings, 0),
+                _ => return Some(Act::Quit),
+            },
+            (Page::Settings, Key::ArrowDown | Key::Tab) => self.setting = (self.setting + 1) % 3,
+            (Page::Settings, Key::ArrowUp) => self.setting = (self.setting + 2) % 3,
+            (Page::Settings, Key::ArrowLeft) if self.setting == 1 => {
+                return Some(Act::Graphics(-1));
+            }
+            (Page::Settings, Key::ArrowRight) if self.setting == 1 => {
+                return Some(Act::Graphics(1));
+            }
+            (Page::Settings, Key::Enter) => match self.setting {
+                0 => self.page = Page::Keys,
+                1 => return Some(Act::Graphics(1)),
+                _ => self.page = Page::Front,
+            },
+            (Page::Settings, Key::Escape) => self.page = Page::Front,
+            (Page::Keys, Key::Enter | Key::Escape) => self.page = Page::Settings,
             _ => {}
         }
         None
     }
 
     /// The same for the mouse.
-    fn point(&mut self, under: Option<usize>, click: bool) -> Option<usize> {
-        if let (Page::Front, Some(row)) = (self.page, under) {
-            self.front = row;
+    fn point(&mut self, under: Option<usize>, click: bool) -> Option<Act> {
+        match (self.page, under) {
+            (Page::Front, Some(row)) => self.front = row,
+            (Page::Settings, Some(row)) => self.setting = row,
+            _ => {}
         }
         // Outside of the rows, a click only closes the keybindings.
         let hit = click && (self.page == Page::Keys || under.is_some());
@@ -248,6 +284,7 @@ fn edit(
     mut cursor: Single<&mut CursorOptions>,
     playtest: Option<Res<crate::playtest::Playtest>>,
     mut pointing: Pointing,
+    mut graphics: ResMut<Graphics>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let mut keys: Vec<(Key, Option<String>)> = typed
@@ -283,8 +320,9 @@ fn edit(
         }
     }
     match chosen {
-        Some(0) => creation.page = Page::Character,
-        Some(_) => drop(exit.write(AppExit::Success)),
+        Some(Act::Go) => creation.page = Page::Character,
+        Some(Act::Graphics(by)) => *graphics = graphics.step(by),
+        Some(Act::Quit) => drop(exit.write(AppExit::Success)),
         None => {}
     }
 }
@@ -297,6 +335,7 @@ pub fn pause(
     mut controls: ResMut<Controls>,
     mut cursor: Single<&mut CursorOptions>,
     playtest: Option<Res<crate::playtest::Playtest>>,
+    mut graphics: ResMut<Graphics>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let (under, click) = pointing.read();
@@ -311,13 +350,17 @@ pub fn pause(
     }
     let mut chosen = creation.point(under, click);
     if escape && creation.page == Page::Front {
-        chosen = Some(0);
+        chosen = Some(Act::Go);
     }
     let pressed = [
         (KeyCode::ArrowDown, Key::ArrowDown),
         (KeyCode::KeyS, Key::ArrowDown),
         (KeyCode::ArrowUp, Key::ArrowUp),
         (KeyCode::KeyW, Key::ArrowUp),
+        (KeyCode::ArrowLeft, Key::ArrowLeft),
+        (KeyCode::KeyA, Key::ArrowLeft),
+        (KeyCode::ArrowRight, Key::ArrowRight),
+        (KeyCode::KeyD, Key::ArrowRight),
         (KeyCode::Enter, Key::Enter),
         (KeyCode::Escape, Key::Escape),
     ];
@@ -325,7 +368,7 @@ pub fn pause(
         chosen = chosen.or(creation.navigate(key));
     }
     match chosen {
-        Some(0) => {
+        Some(Act::Go) => {
             controls.captured = true;
             // This click isn't a blow.
             pointing.mouse.reset(MouseButton::Left);
@@ -333,7 +376,8 @@ pub fn pause(
                 set_cursor(&mut cursor, true);
             }
         }
-        Some(_) => drop(exit.write(AppExit::Success)),
+        Some(Act::Graphics(by)) => *graphics = graphics.step(by),
+        Some(Act::Quit) => drop(exit.write(AppExit::Success)),
         None => {}
     }
 }
@@ -402,13 +446,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_menu_goes_to_the_keybindings_and_back() {
+    fn the_menu_goes_to_the_settings_and_back() {
         let mut menu = Creation::new(&mut Rng::new(1));
         assert_eq!(menu.point(None, true), None);
-        assert_eq!(menu.navigate(&Key::Enter), Some(0));
+        assert_eq!(menu.navigate(&Key::Enter), Some(Act::Go));
         menu.navigate(&Key::ArrowUp);
-        assert_eq!(menu.navigate(&Key::Enter), Some(2));
-        assert_eq!((menu.point(Some(1), true), menu.page), (None, Page::Keys));
-        assert_eq!((menu.navigate(&Key::Escape), menu.page), (None, Page::Front));
+        assert_eq!(menu.navigate(&Key::Enter), Some(Act::Quit));
+        assert_eq!((menu.point(Some(1), true), menu.page), (None, Page::Settings));
+        // Only the graphics can be changed sideways.
+        assert_eq!(menu.navigate(&Key::ArrowLeft), None);
+        assert_eq!((menu.navigate(&Key::Enter), menu.page), (None, Page::Keys));
+        assert_eq!((menu.navigate(&Key::Escape), menu.page), (None, Page::Settings));
+        menu.navigate(&Key::ArrowDown);
+        assert_eq!(menu.navigate(&Key::ArrowLeft), Some(Act::Graphics(-1)));
+        assert_eq!(menu.point(Some(1), true), Some(Act::Graphics(1)));
+        assert_eq!((menu.point(Some(2), true), menu.page), (None, Page::Front));
     }
 }

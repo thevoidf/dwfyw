@@ -5,6 +5,7 @@ use crate::{
     Layer, Screen,
     beast::Species,
     dialogue::Talk,
+    interact::{Blocked, InteractSystems},
     npc::{Npc, Role, Side},
     people::{Character, Step},
     player::Player,
@@ -31,7 +32,8 @@ pub fn plugin(app: &mut App) {
             Update,
             (
                 finish.run_if(resource_exists::<Making>),
-                (mute, tread, mutter, surround).run_if(resource_exists::<Sounds>),
+                (mute, tread, parry.after(InteractSystems), mutter, surround)
+                    .run_if(resource_exists::<Sounds>),
             ),
         );
 }
@@ -54,6 +56,7 @@ pub struct Heard {
     pub mutters: u32,
     /// Howls, roars and rattling bones.
     pub cries: u32,
+    pub blocks: u32,
     /// How loud each of the `Around` sounds is now.
     pub around: [f32; 4],
     pub underfoot: Option<Surface>,
@@ -89,6 +92,8 @@ struct Clips {
     steps: Vec<Vec<f32>>,
     mutters: Vec<Vec<f32>>,
     cries: Vec<Vec<f32>>,
+    /// A blow stopped with bare arms, and with a weapon.
+    blocks: Vec<Vec<f32>>,
     around: Vec<Vec<f32>>,
 }
 
@@ -102,6 +107,7 @@ struct Sounds {
     mutters: Vec<Handle<AudioSource>>,
     /// In the order of `Cry`.
     cries: Vec<Handle<AudioSource>>,
+    blocks: Vec<Handle<AudioSource>>,
     rng: Rng,
 }
 
@@ -135,6 +141,7 @@ fn finish(
         steps: clips.steps.iter().map(&mut add).collect(),
         mutters: clips.mutters.iter().map(&mut add).collect(),
         cries: clips.cries.iter().map(&mut add).collect(),
+        blocks: clips.blocks.iter().map(&mut add).collect(),
         rng: Rng::new(77),
     });
     commands.remove_resource::<Making>();
@@ -196,6 +203,31 @@ fn tread(
             let settings = settings.with_spatial(true).with_spatial_scale(SpatialScale::new(0.3));
             commands.spawn((AudioPlayer::new(clip), settings, *at));
         }
+    }
+}
+
+/// Blows that were stopped.
+fn parry(
+    mut commands: Commands,
+    mut blocked: MessageReader<Blocked>,
+    people: Query<&Transform, With<Character>>,
+    mut sounds: ResMut<Sounds>,
+    mut heard: ResMut<Heard>,
+    loud: Res<Loudness>,
+) {
+    for block in blocked.read() {
+        let Ok(at) = people.get(block.who) else { continue };
+        heard.blocks += 1;
+        let speed = sounds.rng.range(0.9, 1.12);
+        commands.spawn((
+            AudioPlayer::new(sounds.blocks[block.armed as usize].clone()),
+            PlaybackSettings::DESPAWN
+                .with_volume(Volume::Linear(0.6 * loud.0))
+                .with_speed(speed)
+                .with_spatial(true)
+                .with_spatial_scale(SpatialScale::new(0.3)),
+            *at,
+        ));
     }
 }
 
@@ -359,6 +391,7 @@ impl Clips {
             Self {
                 steps: steps.collect(),
                 cries: vec![howl(), growl(), roar(), rattle()],
+                blocks: vec![thud(), clang()],
                 mutters: (0..MUTTERS).map(|i| mumble(&mut Rng::new(i as u64 + 900))).collect(),
                 around: around.into_iter().map(|job| job.join().unwrap()).collect(),
             }
@@ -645,6 +678,28 @@ fn rattle() -> Vec<f32> {
     level(out, 0.7)
 }
 
+/// An arm in the way of a blow.
+fn thud() -> Vec<f32> {
+    let mut out = silence(0.3);
+    burst(&mut out, &mut Rng::new(31), 0.0, 420.0, 1.2, 0.02, 0.6);
+    knock(&mut out, 0.0, 95.0, 0.045, 1.0);
+    level(out, 0.7)
+}
+
+/// Iron on iron. The pitches don't fit together, as in anything that isn't
+/// meant to ring.
+fn clang() -> Vec<f32> {
+    let mut out = silence(0.8);
+    burst(&mut out, &mut Rng::new(32), 0.0, 3800.0, 1.5, 0.008, 0.8);
+    knock(&mut out, 0.0, 180.0, 0.03, 0.7);
+    for (pitch, fade, loud) in
+        [(1130.0, 0.11, 0.45), (1790.0, 0.09, 0.40), (2870.0, 0.07, 0.30), (4310.0, 0.04, 0.22)]
+    {
+        knock(&mut out, 0.0, pitch, fade, loud);
+    }
+    level(out, 0.7)
+}
+
 const BLEND: f32 = 2.0;
 
 /// Makes the end run into the beginning, so that it can go round for ever.
@@ -843,8 +898,13 @@ mod tests {
     fn every_sound_can_be_heard_and_none_is_broken() {
         let clips = Clips::make();
         assert_eq!(clips.steps.len(), SURFACES.len() * STEPS_EACH);
-        for clip in
-            clips.steps.iter().chain(&clips.mutters).chain(&clips.cries).chain(&clips.around)
+        for clip in clips
+            .steps
+            .iter()
+            .chain(&clips.mutters)
+            .chain(&clips.cries)
+            .chain(&clips.blocks)
+            .chain(&clips.around)
         {
             assert!(clip.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
             assert!(loudness(clip) > 0.01, "too quiet: {}", loudness(clip));

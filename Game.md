@@ -43,6 +43,12 @@ Melee: Descibed in items section under Melee
 Ranged: Described in items section under melee
 Magic:  Described in items section under Magic
 
+## Mecanics
+Bow:
+Right Click and hold to draw the bow, release mouse button to shoot.
+Corossbow: 
+Same as bow, it just takes little longer to reload
+
 ## Items
 Melee:
 * Fists
@@ -114,13 +120,19 @@ Island:
 
 ## Interface
 When first opening the game there should be a with options:
-* Start (starts game)
-* Keybindings shows all keybindings
+* Start
+* Settings
 * Quit
+
 Once in game when pausing (esc) it should show you menu:
 * Resume
-* Keybindings shows all keybindings
+* Settings
 * Quit
+
+In Settings:
+* Controls (Keybindings)
+* Graphics (should have 3 settings: High, medium, low)
+
 In game there should be popup interface, it should have tab for
 * All (all items)
 * Weapons
@@ -136,6 +148,11 @@ When you find item that is better than one you have in inventory, it should ligh
 
 ## Keybindings
 * Tab - to open invetory/magic/quset journal
+* WASD - move
+* Space - jump
+* Left Shift - run
+* Left click - attack
+* Right click - block
 
 ## Sound
 Lets add footset sound when you and npc's are walking, mumbling of npc's no full dialoge yet.
