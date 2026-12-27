@@ -13,12 +13,12 @@
 - Scripted playthrough: `cargo run --features dev -- --playtest DIR SCENARIO`.
   Plays by itself, saves screenshots to DIR, and exits with an error if a step
   fails. All start from the menu. Scenarios: `gather`, `potions`
-  (potions, tabs, pausing), `village`, `fight` (and searching bodies), `story`, `events`, `arms`
+  (potions, tabs, pausing, settings), `village`, `fight` (blocking, and searching bodies), `story`, `events`, `arms`
   (arms, magic, the king, stealing), `wilds` (random places, faiths, the dead),
   `faith` (healing, hostile cults and their magic), `craft` (farming, fires, forging, sitting, sleeping), `looks` (weapons in use,
   clothes), `moves` (faces, blows in slow motion, walking), `sounds`, `doors`,
-  `island` (sailing, pirates, skeletons), `hunt` (animals), and `views` (scenery and frame times; run it
-  alone). The others can run three at a time.
+  `island` (sailing, pirates, skeletons), `hunt` (animals), `views` (scenery and frame times) and
+  `graphics` (every graphics setting). Run those two alone. The others can run three at a time.
   Look at the screenshots after visual changes. Keep it updated as the game grows.
   It runs without a window, so that the user can keep using the computer. Leave
   it that way. Only add `--show` at the end if the user asks to watch; then the
@@ -48,3 +48,7 @@
 - Unique things (`Unique`, `Spell`) are only a seed. Names and numbers are worked
   out from it, so that an `Item` stays small and can be a key.
 - Every view should draw in under 16.7 ms on an M1 Pro.
+- What the graphics settings change is all in `src/graphics.rs`. High is how the
+  game is meant to look.
+- Ignore TODO.md file
+- Don't read Game.md unless i ask you to
