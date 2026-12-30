@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Four seasons map</title>
+<meta name="claude:search" content="A proposed game world map with a starting land in the middle and one area for each season around it: spring, summer, fall and winter. Pick an area to zoom in on its roads and places and read what each area holds and how far it is. Illustrated top-down fantasy map, level design plan, world map mock-up.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Grenze+Gotisch:wght@600&family=Alegreya+Sans:wght@400;500;700&display=swap">
+<style>
+:root{color-scheme:dark;--sea:#33575f;--ink:#f3f6f2}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--sea);color:var(--ink);font:17px/1.5 "Alegreya Sans",system-ui,sans-serif;overflow-x:clip}
+h1,h2{font-family:"Grenze Gotisch",Georgia,serif;font-weight:600;line-height:1.05;margin:0}
+h1{font-size:clamp(34px,5vw,50px)}h2{font-size:clamp(34px,4vw,46px)}
+h3{margin:0 0 2px;font-size:17px}p{margin:0;max-width:68ch}
+.in{max-width:1240px;margin:auto;padding-inline:max(16px,3vw)}
+header{padding-block:22px 14px;display:flex;flex-wrap:wrap;gap:12px 32px;align-items:end;justify-content:space-between}
+header p{margin-top:6px}
+nav{display:flex;flex-wrap:wrap;gap:8px}
+button{font:500 16px "Alegreya Sans",sans-serif;min-height:44px;padding:0 16px;border:0;border-radius:6px;background:#23434a;color:var(--ink);cursor:pointer}
+button[aria-pressed=true]{background:#f3f6f2;color:#17333a}
+button:focus-visible{outline:3px solid #ffd35c;outline-offset:2px}
+#map{position:relative;overflow:hidden;aspect-ratio:896/768;max-height:88vh;width:100%;max-width:1240px;margin:auto}
+#land{position:absolute;aspect-ratio:896/768;transition:width .6s,left .6s,top .6s}
+#land img{width:100%;height:100%;display:block}
+#land svg{position:absolute;inset:0;width:100%;height:100%}
+.n,.p{position:absolute;white-space:nowrap;text-shadow:0 0 3px #0b1c20,0 0 5px #0b1c20,0 1px 2px #0b1c20}
+.n{transform:translate(-50%,-50%);font:600 clamp(24px,4.4vw,52px)/1 "Grenze Gotisch",Georgia,serif}
+.p{width:0;height:0;font-weight:700;font-size:14px;line-height:1}
+.p i{position:absolute;left:-5px;top:-5px;width:10px;height:10px;border-radius:50%;background:#fff;border:2px solid #17333a}
+.p.start i{left:-9px;top:-9px;width:18px;height:18px;background:#ff3b3b;border:3px solid #fff}
+.p b{position:absolute;left:11px;top:-7px}.p.l b{left:auto;right:11px}
+.p.minor b{display:none}.zoomed .p.minor b{display:inline}
+@media(max-width:899px){.p b{display:none}.p.start b,.zoomed .p b{display:inline}}
+@media(prefers-reduced-motion:reduce){#land{transition:none}}
+.band{padding-block:clamp(30px,4vw,52px)}
+.g{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,8fr);gap:18px 48px}
+.g dl{margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:16px 32px}
+dt{font-weight:700}dd{margin:0}
+.k{font-size:26px;font-weight:700;margin-top:14px;line-height:1.2}.k small{display:block;font-size:16px;font-weight:400}
+@media(max-width:760px){.g{grid-template-columns:minmax(0,1fr)}}
+.sp{background:#f0b6c4;color:#3a0f1d}.su{background:#f0c33c;color:#33240a}.fa{background:#b8431a;color:#fff6ec}.wi{background:#e4eef6;color:#12283a}
+ol{margin:0;padding-left:22px}li+li{margin-top:10px}
+</style></head><body>
+<header class="in"><div><h1>One land, four seasons</h1><p>Your current land stays as it is and becomes the start. Each season gets a corner around it.</p></div>
+<nav id="nav" aria-label="Zoom to an area"></nav></header>
+<main>
+<div id="map"><div id="land"><img src="map.jpg" alt="Map from above. The current land is in the middle, with spring to the north-west, winter to the north-east, fall to the south-east and summer to the south-west. The island lies in the sea to the west.">
+<svg viewBox="0 0 896 768" aria-hidden="true"><g fill="none" stroke="#fff" stroke-width="1.6" stroke-dasharray="5 5" opacity=".75"><path d="M318 397C280 400 235 392 186 386"/><path d="M300 121C255 190 215 270 172 334"/><path d="M296 667C240 610 200 520 168 438"/></g></svg></div></div>
+<div id="areas"></div>
+<section class="band"><div class="in g"><div><h2>Getting around</h2><p class="k" id="size"></p></div>
+<dl><div><dt>Four ways out of the start</dt><dd>Each season has its own road through the hills. Spring leaves past the old chapel, summer along the village shore, fall past the forsaken house, and winter beside the second inn.</dd></div>
+<div><dt>Always next to the right season</dt><dd>Going round, winter thaws into spring, and summer dries into fall. Snow and leaves fade into each other over 50 metres or so, never at a hard line.</dd></div>
+<div><dt>The ring closes by boat</dt><dd>Roads link spring, winter, fall and summer. The sea lies between summer and spring, so the boat finishes the loop, with the pirate island halfway.</dd></div>
+<div><dt>Short trips, not a huge world</dt><dd>Every season village is about a minute's run from the start, at most, so new random events are never far away.</dd></div></dl></div></section>
+<section class="band" style="background:#23434a"><div class="in g"><div><h2>What we settled</h2></div>
+<ol><li><b>The start keeps its colours.</b> The orange and withered patches stay, as a hint of what lies further out.</li>
+<li><b>Every area is equally hard.</b> Enemies and loot are as strong everywhere, so you can go to any season first.</li>
+<li><b>One dangerous animal for each season.</b> Grey wolves in spring, lions in summer, black wolves in fall and bears in winter. Deer and foxes live everywhere. The people and the dead are the ones the game already has.</li>
+<li><b>Speed comes first.</b> There will be over three times as many trees, and some views already miss the frame time target. So the game first learns to keep only the areas near you, and then the seasons go in one by one.</li></ol></div></section>
+</main>
+<script>{
+const A=[
+{id:"all",n:"Whole map"},{id:"st",n:"Start",v:[0,0,560]},
+{id:"sp",n:"Spring",at:[-150,-290],v:[-110,-245,350],d:280,lead:"Blossom, wet meadows and a wide river.",
+ r:[["Orchard village","Healers, beekeepers and seed sellers, under fruit trees in blossom."],["Abbey","Monks with a herb garden. Learn better healing here."],["River mill and bridge","The only dry way over, so robbers like it too."],["Standing stones","A cult meets here, with a spell book on the altar."],["Wild animals","Grey wolves hunt here. Deer and foxes to hunt yourself."],["Good for","Farming, herbs and potions."]]},
+{id:"su",n:"Summer",at:[-196,190],v:[-90,250,330],d:269,lead:"Wheat, vines and lavender down to a warm coast. Rich, busy and worth robbing.",
+ r:[["Market town","The most merchants outside the city, and nobles to steal from."],["Fishing harbour","A second boat, and the way to the island and to spring."],["Vineyard manor","A noble's estate with guards, work and a full cellar."],["Smugglers' cove","Pirates and their chest, under the cliffs."],["Wild animals","Lions on the dry slopes. Deer and foxes."],["Good for","Trade, cooking and thieving."]]},
+{id:"fa",n:"Fall",at:[215,140],v:[190,220,370],d:459,lead:"Deep red woods with something wrong in them. Easy to get lost in.",
+ r:[["Hunters' village","Buys furs, sells bows and crossbows."],["Old barrows","Grave mounds. The dead walk, and are buried with good arms."],["Sunken church","Stands in a black bog. Holy magic helps."],["Ring in the woods","The second cult, with a spell book of its own."],["Wild animals","Black wolves between the trees. Deer and foxes."],["Good for","Hunting, wood and mushrooms."]]},
+{id:"wi",n:"Winter",at:[176,-146],v:[235,-215,350],d:477,lead:"High peaks, dark pines and deep snow, with a warm town in the middle.",
+ r:[["Miners' town","Smiths who buy ore and sell steel."],["Silver mine","Rich ore, and those who don't share it."],["Frozen lake","Open ice with nowhere to hide from a bear."],["Hospice on the pass","Warm beds halfway along the road from fall."],["Ruined keep","Skeletons hold it now, and guard its chest."],["Wild animals","Bears. Deer and foxes."],["Good for","Mining and blacksmithing."]]}];
+const P=[["start",-128,-1,"You start here"],["",-165,20,"Village","l"],["",192,0,"King's city"],["",-400,0,"Pirate island"],
+["minor",-62,-70,"Old chapel"],["minor",-78,72,"Bandit camp"],["minor",-66,15,"Inn"],["minor",62,-15,"Second inn","l"],["minor",-2,-24,"Windmill"],["minor",32,26,"Windmill"],["minor",104,21,"Forsaken house"],
+["",-118,-222,"Orchard village"],["",-28,-192,"Abbey"],["",-140,-256,"River mill"],["",-150,-332,"Standing stones"],
+["",-110,232,"Market town"],["",-208,284,"Fishing harbour"],["",-18,290,"Vineyard manor"],["",-86,330,"Smugglers' cove"],
+["",150,226,"Hunters' village"],["",252,290,"Old barrows"],["",112,306,"Sunken church","l"],["",318,206,"Ring in the woods","l"],
+["",216,-206,"Miners' town"],["",146,-298,"Silver mine"],["",286,-250,"Frozen lake"],["",310,-66,"Hospice","l"],["",304,-328,"Ruined keep","l"]];
+const $=i=>document.getElementById(i),land=$("land"),px=x=>(x+512)/8.96,pz=z=>(z+384)/7.68;
+land.insertAdjacentHTML("beforeend",A.filter(a=>a.at).concat({n:"The start",at:[70,-74]}).map(a=>`<span class="n" style="left:${px(a.at[0])}%;top:${pz(a.at[1])}%">${a.n}</span>`).join("")+
+P.map(p=>`<span class="p ${p[0]} ${p[4]||""}" style="left:${px(p[1])}%;top:${pz(p[2])}%"><i></i><b>${p[3]}</b></span>`).join(""));
+$("nav").innerHTML=A.map(a=>`<button id="b-${a.id}">${a.n}</button>`).join("");
+let now="all";
+const show=id=>{now=id;const a=A.find(a=>a.id===id),m=$("map"),w=m.clientWidth,h=m.clientHeight;
+ const s=a.v?Math.max(w/a.v[2],w/896,h/768):Math.max(w/896,h/768);
+ const W=896*s,H=768*s,c=a.v||[-64,0],lim=(v,min)=>Math.min(0,Math.max(min,v));
+ land.style.width=W+"px";land.style.left=lim(w/2-(c[0]+512)*s,w-W)+"px";land.style.top=lim(h/2-(c[1]+384)*s,h-H)+"px";
+ m.classList.toggle("zoomed",!!a.v);A.forEach(b=>$("b-"+b.id).setAttribute("aria-pressed",b.id===id))};
+A.forEach(a=>$("b-"+a.id).addEventListener("click",()=>show(a.id)));
+const ro=new ResizeObserver(()=>show(now));ro.observe($("map"));show("all");
+$("areas").innerHTML=A.filter(a=>a.r).map(a=>`<section class="band ${a.id}"><div class="in g"><div><h2>${a.n}</h2><p>${a.lead}</p><p class="k">${a.d} m from the start<small>${Math.round(a.d/7)} seconds running, ${Math.round(a.d/3.8)} walking</small></p></div><dl>${a.r.map(r=>`<div><dt>${r[0]}</dt><dd>${r[1]}</dd></div>`).join("")}</dl></div></section>`).join("");
+$("size").innerHTML="3.8 times as much land<small>12 hectares now, about 46 with the seasons</small>";
+}</script></body></html>

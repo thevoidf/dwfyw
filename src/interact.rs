@@ -11,9 +11,11 @@ use crate::{
     craft::{Plot, Till, Trade, Trades},
     items::{Inventory, Item, ItemModels, Style},
     meshes::{LOG_LENGTH, LOG_RADIUS, TreeKind},
+    mount::{Mount, Riding},
     npc::{Npc, Role, Side},
     people::{BodySystems, Character, Held, Strike},
     player::{Controls, Notices, Panel, Player, PlayerSystems},
+    portal::Portal,
     story::Story,
     terrain::{self, Rng},
     textures::Materials,
@@ -328,11 +330,19 @@ fn find_target(
             With<Fireplace>,
             With<Plot>,
             With<Boat>,
+            With<Mount>,
+            With<Portal>,
         )>,
     >,
-    boats: Query<(), With<Boat>>,
+    big: Query<(), Or<(With<Boat>, With<Mount>)>>,
+    riding: Res<Riding>,
     mut target: ResMut<Target>,
 ) {
+    // From the saddle nothing else is within reach.
+    if riding.on.is_some() {
+        target.0 = None;
+        return;
+    }
     let (entity, player, character, transform) = *player;
     let eye = Player::eye(transform);
     let forward = player.look(character) * Dir3::NEG_Z;
@@ -341,10 +351,10 @@ fn find_target(
     let start = camera.translation + forward * (eye - camera.translation).dot(*forward).max(0.0);
     let filter = SpatialQueryFilter::from_mask([Layer::World, Layer::Item, Layer::Person])
         .with_excluded_entities([entity]);
-    // Getting into a boat takes a jump, so it may be further away.
+    // Getting into a boat or a saddle takes a jump, so it may be further away.
     target.0 = space
         .cast_ray(start.real(), forward, REACH + 2.0, true, &filter)
-        .filter(|hit| hit.distance.f32() < REACH || boats.contains(hit.entity))
+        .filter(|hit| hit.distance.f32() < REACH || big.contains(hit.entity))
         .map(|hit| hit.entity)
         .filter(|&entity| interactive.contains(entity));
 }
@@ -525,9 +535,11 @@ fn apply_damage(
         Has<Player>,
         Option<&Npc>,
         &Held,
+        Entity,
     )>,
     bag: Res<Inventory>,
     buffs: Res<Buffs>,
+    mut blows: Local<u32>,
 ) {
     let mut all: Vec<Hurt> = hurt.read().copied().collect();
     let mut next = 0;
@@ -536,13 +548,21 @@ fn apply_damage(
         let Hurt { target, by, amount, kind, push, power, lingering } = hit;
         next += 1;
         let from = people.get(by).map(|p| p.3.translation).ok();
-        let Ok((mut health, mut character, mut velocity, at, is_player, npc, held)) =
+        let Ok((mut health, mut character, mut velocity, at, is_player, npc, held, _)) =
             people.get_mut(target)
         else {
             continue;
         };
         if character.dead {
             continue;
+        }
+        if is_player && kind == Harm::Blow && !lingering && bag.warded(Power::Fading) {
+            *blows += 1;
+            if (*blows).is_multiple_of(4) {
+                let color = Vec3::new(0.3, 0.9, 1.4);
+                bursts.write(Burst { at: at.translation, away: Vec3::Y, color, count: 12 });
+                continue;
+            }
         }
         // Armour is no use against poison that is in you already.
         let taken = if is_player && !lingering {
@@ -564,7 +584,14 @@ fn apply_damage(
         if stopped > 0.0 {
             blocked.write(Blocked { who: target, armed: held.0.is_some() });
         }
-        let done = amount * (1.0 - taken) * weakness * (1.0 - stopped);
+        let mut done = amount * (1.0 - taken) * weakness * (1.0 - stopped);
+        if kind == Harm::Blow && !lingering && stopped == 0.0 {
+            match power {
+                Some(Power::Unmaking) => done += health.now.max(0.0) * 0.15,
+                Some(Power::Freezing) => character.chill = 4.0,
+                _ => {}
+            }
+        }
         health.now -= done;
         character.seated = false;
         if let Some(from) = from {
@@ -580,6 +607,7 @@ fn apply_damage(
             let away = from.map_or(Vec3::Y, |from| (at.translation - from).normalize_or(Vec3::Y));
             let color = match npc.map(|npc| npc.role) {
                 Some(Role::Skeleton) => Vec3::new(0.55, 0.49, 0.37),
+                Some(Role::Strange) => crate::realm::blood(),
                 _ if undead => Vec3::new(0.05, 0.05, 0.03),
                 _ => BLOOD,
             };
@@ -607,6 +635,27 @@ fn apply_damage(
             && let Ok((mut health, ..)) = people.get_mut(by)
         {
             health.heal(done * 0.25);
+        }
+        if power == Some(Power::Storming)
+            && !lingering
+            && let Ok(from) = people.get(target).map(|p| p.3.translation)
+        {
+            // On to whoever is nearest, but never to a friend or a bystander.
+            let next = people
+                .iter()
+                .filter(|p| p.5.is_some_and(|npc| npc.side != Side::Friend && npc.hostile()))
+                .filter(|p| p.7 != target && p.7 != by && !p.1.dead)
+                .map(|p| (p.7, p.3.translation))
+                .filter(|p| p.1.distance(from) < 8.0)
+                .min_by(|a, b| a.1.distance(from).total_cmp(&b.1.distance(from)));
+            if let Some((next, at)) = next {
+                let color = Vec3::new(0.7, 0.9, 1.6);
+                for i in 0..6 {
+                    let at = from.lerp(at, i as f32 / 5.0) + Vec3::Y * 0.3;
+                    bursts.write(Burst { at, away: Vec3::Y, color, count: 4 });
+                }
+                all.push(Hurt { push: 1.0, lingering: true, ..Hurt::new(next, by, amount * 0.6) });
+            }
         }
         if is_player
             && kind == Harm::Blow

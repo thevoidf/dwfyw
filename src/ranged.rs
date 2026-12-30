@@ -3,26 +3,29 @@
 use crate::{
     Layer, Life, Screen,
     interact::{Harm, Hurt, InteractSystems},
-    items::{Inventory, Item, ItemModels, Style},
+    items::{BOW_TIP, Inventory, Item, ItemModels, Style},
     npc::Npc,
-    people::{BodySystems, Character},
-    player::{Controls, Notices, Player, PlayerSystems},
+    people::{BodySystems, Character, Held, Rig},
+    player::{Controls, Notices, Player, PlayerSystems, ViewItem},
+    pose::{ARROW_REST, nock, pull},
     terrain,
     unique::Power,
     world::spawn_item,
 };
 use avian3d::{math::*, prelude::*};
-use bevy::prelude::*;
+use bevy::{light::NotShadowCaster, prelude::*};
 
 pub fn plugin(app: &mut App) {
-    app.add_message::<Loose>().add_systems(
-        Update,
-        (
-            aim.after(PlayerSystems).before(BodySystems),
-            (launch, fly).chain().after(aim).before(InteractSystems),
+    app.add_message::<Loose>()
+        .add_systems(
+            Update,
+            (
+                aim.after(PlayerSystems).before(BodySystems),
+                (launch, fly).chain().after(aim).before(InteractSystems),
+            )
+                .run_if(in_state(Screen::Playing)),
         )
-            .run_if(in_state(Screen::Playing)),
-    );
+        .add_systems(Update, (string, bend).chain().after(BodySystems));
 }
 
 /// How fast things leave a bow drawn all the way, and a crossbow.
@@ -47,7 +50,7 @@ struct Missile {
     age: f32,
 }
 
-/// Draws the player's bow for as long as the right button is held, and shoots
+/// Draws the player's bow for as long as the left button is held, and shoots
 /// when it is let go. A crossbow has to be loaded again before the next time.
 #[allow(clippy::too_many_arguments)]
 fn aim(
@@ -72,13 +75,10 @@ fn aim(
         body.draw = 0.0;
         return;
     }
-    if mouse.just_pressed(MouseButton::Right) && bag.count(ammo) == 0 {
+    if mouse.just_pressed(MouseButton::Left) && bag.count(ammo) == 0 {
         notices.push(format!("You have no {}s", ammo.name().to_lowercase()));
     }
-    if mouse.just_pressed(MouseButton::Left) && body.draw == 0.0 {
-        notices.push("Hold the right mouse button to aim, and let go to shoot");
-    }
-    let held = mouse.pressed(MouseButton::Right) && bag.count(ammo) > 0;
+    let held = mouse.pressed(MouseButton::Left) && bag.count(ammo) > 0;
     let crossbow = weapon.style == Style::Crossbow;
     let before = body.draw;
     let mut share = None;
@@ -109,6 +109,94 @@ fn aim(
         ammo,
     });
 }
+
+/// A piece of a bow in somebody's hand.
+#[derive(Component)]
+struct Part {
+    of: Entity,
+    kind: Piece,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Piece {
+    Limbs,
+    /// Half of the string, above the arrow or below it.
+    String(f32),
+    Arrow,
+}
+
+/// Puts a bow into the hands of those who hold one now.
+fn string(
+    mut commands: Commands,
+    changed: Query<(Entity, &Held, &Rig, Has<Player>), Changed<Held>>,
+    view: Query<Entity, With<ViewItem>>,
+    parts: Query<(Entity, &Part)>,
+    models: Res<ItemModels>,
+) {
+    for (of, held, rig, player) in &changed {
+        for (part, _) in parts.iter().filter(|(_, part)| part.of == of) {
+            commands.entity(part).despawn();
+        }
+        let Some(limbs) = held.0.and_then(|item| models.limbs(item)) else { continue };
+        let seen = view.iter().filter(|_| player).map(|hand| (hand, true));
+        for (hand, own) in seen.chain([(rig.hand, false)]) {
+            let arrow = models.get(Item::Arrow);
+            let string = (Mesh3d(models.string.clone()), arrow.1.clone());
+            for (kind, model) in [
+                (Piece::Limbs, limbs.clone()),
+                (Piece::String(1.0), string.clone()),
+                (Piece::String(-1.0), string),
+                (Piece::Arrow, arrow),
+            ] {
+                let mut part = commands.spawn((Part { of, kind }, model, ChildOf(hand)));
+                if own {
+                    part.insert(NotShadowCaster);
+                }
+            }
+        }
+    }
+}
+
+/// Bends bows, and moves the string and the arrow with the hand on them.
+fn bend(mut parts: Query<(&Part, &mut Transform, &mut Visibility)>, people: Query<&Character>) {
+    for (part, mut at, mut shown) in &mut parts {
+        let Ok(body) = people.get(part.of) else { continue };
+        *at = part.kind.place(body.draw);
+        if part.kind == Piece::Arrow {
+            shown.set_if_neq(if body.draw > 0.0 && !body.dead {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            });
+        }
+    }
+}
+
+impl Piece {
+    /// Where it is, as seen from the hand that holds the bow.
+    fn place(self, draw: f32) -> Transform {
+        // The ends come closer to the archer, and to each other.
+        let bent = Vec3::new(1.0, 1.0 - 0.07 * pull(draw), 1.0 + 0.6 * pull(draw));
+        let nock = nock(draw);
+        match self {
+            Self::Limbs => Transform::from_scale(bent),
+            Self::String(side) => {
+                let way = BOW_TIP * bent * Vec3::new(1.0, side, 1.0) - nock;
+                Transform::from_translation(nock)
+                    .with_rotation(Quat::from_rotation_arc(Vec3::Y, way.normalize()))
+                    .with_scale(Vec3::new(1.0, way.length(), 1.0))
+            }
+            Self::Arrow => {
+                let way = (ARROW_REST - nock).normalize();
+                Transform::from_translation(nock + way * ARROW_TAIL)
+                    .with_rotation(Quat::from_rotation_arc(Vec3::Y, way))
+            }
+        }
+    }
+}
+
+/// From the middle of an arrow to its end.
+const ARROW_TAIL: f32 = 0.36;
 
 /// Which way to shoot to hit something `d` away, allowing for the drop.
 pub fn lead(d: Vec3, speed: f32) -> Vec3 {
@@ -188,6 +276,26 @@ fn fly(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_string_goes_from_end_to_end_and_the_arrow_with_it() {
+        for draw in [0.0, 0.5, 1.0] {
+            let limbs = Piece::Limbs.place(draw);
+            let [upper, lower] = [1.0, -1.0].map(|side| {
+                let string = Piece::String(side).place(draw);
+                let tip = limbs.transform_point(BOW_TIP * Vec3::new(1.0, side, 1.0));
+                assert!(string.transform_point(Vec3::Y).distance(tip) < 1e-4);
+                string.translation
+            });
+            let arrow = Piece::Arrow.place(draw);
+            let tail = arrow.transform_point(Vec3::NEG_Y * ARROW_TAIL);
+            assert!(upper == lower && tail.distance(upper) < 1e-4);
+            // It never leaves the bow, and points ahead.
+            assert!(arrow.transform_point(Vec3::Y * ARROW_TAIL).z < -0.1);
+        }
+        let back = |draw| Piece::Arrow.place(draw).translation.z;
+        assert!(back(1.0) - back(0.0) > 0.3, "the arrow isn't drawn");
+    }
 
     #[test]
     fn arrows_come_down_where_they_were_aimed() {

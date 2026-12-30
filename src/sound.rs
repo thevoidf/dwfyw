@@ -6,6 +6,7 @@ use crate::{
     beast::Species,
     dialogue::Talk,
     interact::{Blocked, InteractSystems},
+    mount::Voice,
     npc::{Npc, Role, Side},
     people::{Character, Step},
     player::Player,
@@ -32,19 +33,48 @@ pub fn plugin(app: &mut App) {
             Update,
             (
                 finish.run_if(resource_exists::<Making>),
-                (mute, tread, parry.after(InteractSystems), mutter, surround)
+                (mute, sample, tread, parry.after(InteractSystems), mutter, wings, surround)
                     .run_if(resource_exists::<Sounds>),
             ),
         );
 }
 
-/// How loud everything is: 1 is normal and 0 is silent.
-#[derive(Resource)]
-pub struct Loudness(pub f32);
+/// What the settings say about sound. Levels are in tenths.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct Loudness {
+    /// Feet, voices, blows and wings.
+    pub fx: i32,
+    /// Everything in `Around`.
+    pub ambience: i32,
+    /// Until M is pressed again.
+    pub muted: bool,
+    /// For playtests, whatever else is chosen.
+    pub silent: bool,
+}
 
 impl Default for Loudness {
     fn default() -> Self {
-        Self(1.0)
+        Self { fx: LOUDEST, ambience: LOUDEST, muted: false, silent: false }
+    }
+}
+
+pub const LOUDEST: i32 = 10;
+
+impl Loudness {
+    pub fn fx(&self) -> f32 {
+        self.factor(self.fx)
+    }
+
+    pub fn ambience(&self) -> f32 {
+        self.factor(self.ambience)
+    }
+
+    fn factor(&self, level: i32) -> f32 {
+        if self.muted || self.silent {
+            return 0.0;
+        }
+        // Half as loud to the ear is much less than half as strong.
+        (level as f32 / LOUDEST as f32).powi(2)
     }
 }
 
@@ -57,8 +87,10 @@ pub struct Heard {
     /// Howls, roars and rattling bones.
     pub cries: u32,
     pub blocks: u32,
+    /// Beats of a dragon's wings.
+    pub flaps: u32,
     /// How loud each of the `Around` sounds is now.
-    pub around: [f32; 4],
+    pub around: [f32; 5],
     pub underfoot: Option<Surface>,
 }
 
@@ -83,9 +115,11 @@ pub enum Around {
     Rustle,
     Birds,
     Sea,
+    /// What the air does behind portals.
+    Hum,
 }
 
-const AROUND: [Around; 4] = [Around::Wind, Around::Rustle, Around::Birds, Around::Sea];
+const AROUND: [Around; 5] = [Around::Wind, Around::Rustle, Around::Birds, Around::Sea, Around::Hum];
 
 /// Sounds before they become assets.
 struct Clips {
@@ -94,6 +128,7 @@ struct Clips {
     cries: Vec<Vec<f32>>,
     /// A blow stopped with bare arms, and with a weapon.
     blocks: Vec<Vec<f32>>,
+    flap: Vec<f32>,
     around: Vec<Vec<f32>>,
 }
 
@@ -108,6 +143,8 @@ struct Sounds {
     /// In the order of `Cry`.
     cries: Vec<Handle<AudioSource>>,
     blocks: Vec<Handle<AudioSource>>,
+    /// One beat of big wings.
+    flap: Handle<AudioSource>,
     rng: Rng,
 }
 
@@ -138,6 +175,7 @@ fn finish(
         ));
     }
     commands.insert_resource(Sounds {
+        flap: add(&clips.flap),
         steps: clips.steps.iter().map(&mut add).collect(),
         mutters: clips.mutters.iter().map(&mut add).collect(),
         cries: clips.cries.iter().map(&mut add).collect(),
@@ -150,8 +188,25 @@ fn finish(
 fn mute(keys: Res<ButtonInput<KeyCode>>, screen: Res<State<Screen>>, mut loud: ResMut<Loudness>) {
     // On the character screen, M may be part of a name.
     if *screen.get() == Screen::Playing && keys.just_pressed(KeyCode::KeyM) {
-        loud.0 = if loud.0 > 0.0 { 0.0 } else { 1.0 };
+        loud.muted = !loud.muted;
     }
+}
+
+/// Lets those in the settings hear how loud they have made it.
+fn sample(
+    mut commands: Commands,
+    mut sounds: ResMut<Sounds>,
+    loud: Res<Loudness>,
+    mut last: Local<Option<i32>>,
+) {
+    if last.replace(loud.fx).is_none_or(|last| last == loud.fx) {
+        return;
+    }
+    let clip = sounds.blocks[1].clone();
+    let volume = Volume::Linear(0.5 * loud.fx());
+    let speed = sounds.rng.range(0.95, 1.05);
+    let settings = PlaybackSettings::DESPAWN.with_volume(volume).with_speed(speed);
+    commands.spawn((AudioPlayer::new(clip), settings));
 }
 
 fn underfoot(feet: Vec3) -> Surface {
@@ -188,10 +243,10 @@ fn tread(
         let kind = SURFACES.iter().position(|&s| s == surface).unwrap();
         let which = kind * STEPS_EACH + sounds.rng.index(STEPS_EACH);
         let clip = sounds.steps[which].clone();
-        // Paws are quieter than boots.
-        let light = if body.beast { 0.45 } else { 1.0 };
+        // Paws are quieter than boots and hooves.
+        let light = if body.beast && body.size.half < 1.0 { 0.45 } else { 1.0 };
         let hurry = 0.6 + 0.4 * smoothstep(2.0, 7.0, velocity.length());
-        let volume = Volume::Linear(if mine { 0.42 } else { 0.8 } * light * hurry * loud.0);
+        let volume = Volume::Linear(if mine { 0.42 } else { 0.8 } * light * hurry * loud.fx());
         let speed = sounds.rng.range(0.92, 1.08);
         let settings = PlaybackSettings::DESPAWN.with_volume(volume).with_speed(speed);
         if mine {
@@ -203,6 +258,33 @@ fn tread(
             let settings = settings.with_spatial(true).with_spatial_scale(SpatialScale::new(0.3));
             commands.spawn((AudioPlayer::new(clip), settings, *at));
         }
+    }
+}
+
+/// What a dragon does with its wings and its throat.
+fn wings(
+    mut commands: Commands,
+    mut voices: MessageReader<Voice>,
+    mut sounds: ResMut<Sounds>,
+    mut heard: ResMut<Heard>,
+    loud: Res<Loudness>,
+) {
+    for voice in voices.read() {
+        let (clip, volume, speed) = match voice {
+            Voice::Flap => {
+                heard.flaps += 1;
+                (sounds.flap.clone(), 0.55, sounds.rng.range(0.9, 1.1))
+            }
+            // Lower than a lion.
+            Voice::Roar => {
+                heard.cries += 1;
+                (sounds.cries[Cry::Roar as usize].clone(), 0.7, 0.62)
+            }
+        };
+        // It is right below the only one who rides it.
+        let volume = Volume::Linear(volume * loud.fx());
+        let settings = PlaybackSettings::DESPAWN.with_volume(volume).with_speed(speed);
+        commands.spawn((AudioPlayer::new(clip), settings));
     }
 }
 
@@ -222,7 +304,7 @@ fn parry(
         commands.spawn((
             AudioPlayer::new(sounds.blocks[block.armed as usize].clone()),
             PlaybackSettings::DESPAWN
-                .with_volume(Volume::Linear(0.6 * loud.0))
+                .with_volume(Volume::Linear(0.6 * loud.fx()))
                 .with_speed(speed)
                 .with_spatial(true)
                 .with_spatial_scale(SpatialScale::new(0.3)),
@@ -262,7 +344,9 @@ fn mutter(
             }
             let near = npcs.iter().filter(|(_, npc, body, at)| {
                 !body.dead
-                    && (npc.foe.is_none() || npc.role.undead() || npc.side == Side::Beast)
+                    && (npc.foe.is_none()
+                        || npc.role.undead()
+                        || matches!(npc.side, Side::Beast | Side::Strange))
                     && npc.side != Side::Game
                     && at.translation.distance(me.translation)
                         < if npc.side == Side::Beast { 45.0 } else { 11.0 }
@@ -280,10 +364,12 @@ fn mutter(
     let Some((_, npc, _, at)) = speaker.and_then(|who| npcs.get(who).ok()) else { return };
     let cry = match npc.role {
         Role::Beast(Species::Lion) => Some(Cry::Roar),
+        Role::Beast(Species::Bear) => npc.foe.is_some().then_some(Cry::Roar),
         // They howl to each other, and growl at everyone else.
         Role::Beast(_) if npc.foe.is_none() => Some(Cry::Howl),
         Role::Beast(_) => Some(Cry::Growl),
         Role::Skeleton => Some(Cry::Rattle),
+        Role::Strange => Some([Cry::Rattle, Cry::Growl, Cry::Howl][npc.name.len() % 3]),
         _ => None,
     };
     if let Some(cry) = cry {
@@ -292,12 +378,16 @@ fn mutter(
             Cry::Howl | Cry::Roar => (1.0, 0.09),
             _ => (0.9, 0.3),
         };
-        let speed = sounds.rng.range(0.9, 1.1);
+        let mut speed = sounds.rng.range(0.9, 1.1);
+        if npc.role == Role::Strange {
+            // Familiar, but wrong.
+            speed *= [0.45, 0.6, 1.7][npc.name.len() / 3 % 3];
+        }
         heard.cries += 1;
         commands.spawn((
             AudioPlayer::new(sounds.cries[cry as usize].clone()),
             PlaybackSettings::DESPAWN
-                .with_volume(Volume::Linear(volume * loud.0))
+                .with_volume(Volume::Linear(volume * loud.fx()))
                 .with_speed(speed)
                 .with_spatial(true)
                 .with_spatial_scale(SpatialScale::new(scale)),
@@ -318,7 +408,7 @@ fn mutter(
     commands.spawn((
         AudioPlayer::new(clip),
         PlaybackSettings::DESPAWN
-            .with_volume(Volume::Linear(0.85 * loud.0))
+            .with_volume(Volume::Linear(0.85 * loud.fx()))
             .with_speed(speed)
             .with_spatial(true)
             .with_spatial_scale(SpatialScale::new(0.35)),
@@ -327,7 +417,10 @@ fn mutter(
 }
 
 /// How loud each sound of the surroundings should be at a place.
-fn mix(at: Vec3, sheltered: bool) -> [f32; 4] {
+fn mix(at: Vec3, sheltered: bool) -> [f32; 5] {
+    if crate::realm::beyond(at.x) {
+        return [0.14, 0.0, 0.0, 0.0, 0.5];
+    }
     let mut woods = 0.0;
     let mut dead = 0.0;
     for i in 0..9 {
@@ -350,6 +443,7 @@ fn mix(at: Vec3, sheltered: bool) -> [f32; 4] {
         // Nothing sings where the trees have died.
         (0.05 + 0.60 * woods) * alive * walls,
         (0.75 * sea * sea) * walls,
+        0.0,
     ]
 }
 
@@ -372,7 +466,7 @@ fn surround(
     }
     for (kind, mut sink) in &mut playing {
         let i = AROUND.iter().position(|a| a == kind).unwrap();
-        sink.set_volume(Volume::Linear(heard.around[i] * loud.0));
+        sink.set_volume(Volume::Linear(heard.around[i] * loud.ambience()));
     }
 }
 
@@ -386,17 +480,32 @@ impl Clips {
             (0..STEPS_EACH).map(move |i| footstep(surface, &mut Rng::new(i as u64 + 40)))
         });
         std::thread::scope(|scope| {
-            let around: [fn() -> Vec<f32>; 4] = [wind, rustle, birds, sea];
+            let around: [fn() -> Vec<f32>; 5] = [wind, rustle, birds, sea, hum];
             let around = around.map(|make| scope.spawn(make));
             Self {
                 steps: steps.collect(),
                 cries: vec![howl(), growl(), roar(), rattle()],
                 blocks: vec![thud(), clang()],
+                flap: flap(),
                 mutters: (0..MUTTERS).map(|i| mumble(&mut Rng::new(i as u64 + 900))).collect(),
                 around: around.into_iter().map(|job| job.join().unwrap()).collect(),
             }
         })
     }
+}
+
+/// Air pushed down by a wing.
+fn flap() -> Vec<f32> {
+    let mut rng = Rng::new(77);
+    let (mut low, mut high) = (Band::new(95.0, 0.7), Band::new(420.0, 0.8));
+    (0..(RATE * 0.55) as usize)
+        .map(|i| {
+            let t = i as f32 / RATE / 0.55;
+            let air = rng.range(-1.0, 1.0);
+            let swell = smoothstep(0.0, 0.32, t) * (1.0 - smoothstep(0.32, 1.0, t));
+            (low.pass(air) * 3.4 + high.pass(air) * 0.8 * swell) * swell
+        })
+        .collect()
 }
 
 /// 16-bit mono, as a wav file.
@@ -758,6 +867,26 @@ fn wind() -> Vec<f32> {
     level(looped(out), 0.7)
 }
 
+/// Low notes that don't quite agree with each other, and now and then a high one.
+fn hum() -> Vec<f32> {
+    let mut rng = Rng::new(9);
+    let mut out = silence(26.0 + BLEND);
+    let notes = [55.0, 55.4, 82.1, 110.7, 164.4, 233.5];
+    let mut drifts: Vec<Drift> =
+        notes.iter().map(|_| Drift::new(rng.range(1.5, 4.0), &mut rng)).collect();
+    let mut phases = [0.0f32; 6];
+    for sample in &mut out {
+        for (i, (phase, drift)) in phases.iter_mut().zip(&mut drifts).enumerate() {
+            let swell = drift.next(&mut rng);
+            *phase = (*phase + notes[i] * (1.0 + 0.006 * swell) / RATE).fract();
+            let loud =
+                if i < 2 { 0.5 + 0.5 * swell } else { swell * swell / (1.0 + i as f32 * 0.3) };
+            *sample += (*phase * TAU).sin() * loud;
+        }
+    }
+    level(looped(out), 0.55)
+}
+
 fn rustle() -> Vec<f32> {
     let mut rng = Rng::new(2);
     let mut out = silence(22.0 + BLEND);
@@ -892,6 +1021,16 @@ mod tests {
 
     fn loudness(clip: &[f32]) -> f32 {
         (clip.iter().map(|s| s * s).sum::<f32>() / clip.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn each_level_only_changes_its_own_sounds() {
+        let normal = Loudness::default();
+        assert_eq!((normal.fx(), normal.ambience()), (1.0, 1.0));
+        let quiet = Loudness { fx: 0, ambience: 5, ..normal };
+        assert_eq!((quiet.fx(), quiet.ambience()), (0.0, 0.25));
+        let muted = Loudness { muted: true, ..normal };
+        assert_eq!((muted.fx(), muted.ambience()), (0.0, 0.0));
     }
 
     #[test]

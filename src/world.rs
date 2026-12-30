@@ -3,17 +3,19 @@
 
 use crate::{
     Layer, Life, Screen,
+    afar::{Afar, OfLife},
     buildings::Buildings,
     comfort::Fireplace,
     graphics::Graphics,
     interact::{Choppable, Loot, Mineable, Pickup},
     items::{Item, ItemModels, Station},
+    lands,
     magic::{School, Spell},
     meshes::{self, MeshBuilder, TreeKind},
     story::Story,
     terrain::{
-        self, CAMP, CITY, CORNER, FORSAKEN, INNS, ISLE, MILLS, RUIN, Rng, START, TALL, VILLAGE,
-        WIDE, on_ground,
+        self, BOG, CAMP, CITY, CORNER, Crop, FORSAKEN, INNS, ISLE, LAKE, MIDDLE, MILLS, RUIN, Rng,
+        START, Season, TALL, VILLAGE, WIDE, on_ground,
     },
     textures::{self, GroundMaterial, Materials, WaterMaterial},
     unique::{Grade, treasure},
@@ -71,6 +73,7 @@ struct TreeHandles {
     wood: Handle<Mesh>,
     /// From close by, and from far away.
     leaves: Option<[Handle<Mesh>; 2]>,
+    sketch: [MeshBuilder; 2],
     height: f32,
 }
 
@@ -102,6 +105,7 @@ fn create_assets(
                         .leaves
                         .zip(model.far_leaves)
                         .map(|(a, b)| [a, b].map(|m| meshes.add(m))),
+                    sketch: model.sketch,
                     height: model.height,
                 }
             });
@@ -121,8 +125,14 @@ fn create_assets(
     commands.insert_resource(materials);
 }
 
-fn clear_life(mut commands: Commands, life: Query<Entity, With<Life>>, mut meadow: ResMut<Meadow>) {
+fn clear_life(
+    mut commands: Commands,
+    life: Query<Entity, OfLife>,
+    mut meadow: ResMut<Meadow>,
+    mut afar: ResMut<Afar>,
+) {
     meadow.recover();
+    afar.clear();
     for entity in &life {
         commands.entity(entity).try_despawn();
     }
@@ -200,17 +210,42 @@ fn spawn_ground(
 }
 
 fn spawn_sea(mut commands: Commands, materials: Res<Materials>, mut meshes: ResMut<Assets<Mesh>>) {
-    // Reaches past the horizon, but only a little way in under the beach.
-    let (east, west, wide) = (-150.0, -2500.0, 2600.0);
-    let size = Vec2::new(east - west, wide * 2.0);
-    commands.spawn((
-        Name::new("Sea"),
-        Mesh3d(meshes.add(Plane3d::new(Vec3::Y, size / 2.0))),
-        MeshMaterial3d(materials.water.clone()),
-        Transform::from_xyz((east + west) / 2.0, 0.0, 0.0),
-        NotShadowCaster,
-        NotShadowReceiver,
-    ));
+    // Reaches the horizon even from the back of a dragon, but only a little way
+    // in under the beaches.
+    let far = 12000.0;
+    let parts = [
+        [Vec2::new(-far, -far), Vec2::new(-150.0, far)],
+        [Vec2::new(-150.0, CORNER.y), Vec2::new(112.0, -215.0)],
+        [Vec2::new(-150.0, 290.0), Vec2::new(far, far)],
+        // Behind the hills, where only those who fly can see it.
+        [Vec2::new(-150.0, -far), Vec2::new(far, CORNER.y)],
+        [Vec2::new(-CORNER.x - 128.0, CORNER.y), Vec2::new(far, 290.0)],
+    ];
+    let mut flat = |[low, high]: [Vec2; 2]| meshes.add(Plane3d::new(Vec3::Y, (high - low) / 2.0));
+    for part in parts {
+        let middle = (part[0] + part[1]) / 2.0;
+        commands.spawn((
+            Name::new("Sea"),
+            Mesh3d(flat(part)),
+            MeshMaterial3d(materials.water.clone()),
+            Transform::from_xyz(middle.x, 0.0, middle.y),
+            NotShadowCaster,
+            NotShadowReceiver,
+        ));
+    }
+    // The frozen lake, and the pools of the bog.
+    for (name, (at, half, level), material) in
+        [("Ice", LAKE, &materials.ice), ("Bog", BOG, &materials.bog)]
+    {
+        let half = half * 1.3;
+        commands.spawn((
+            Name::new(name),
+            Mesh3d(flat([-half, half])),
+            MeshMaterial3d(material.clone()),
+            Transform::from_xyz(at.x, level + 0.03, at.y),
+            NotShadowCaster,
+        ));
+    }
 }
 
 /// The leaves of a tree as they look from close by, or from far away.
@@ -220,66 +255,132 @@ pub enum Leaves {
     Far,
 }
 
+/// Which trees grow somewhere.
+fn species(rng: &mut Rng, x: f32, z: f32) -> TreeKind {
+    let mut roll = rng.unit();
+    for season in Season::ALL {
+        roll -= season.share(x, z);
+        if roll < 0.0 {
+            let dead = rng.unit() < terrain::withered(x, z) * 0.85;
+            let other = rng.unit();
+            return match season {
+                _ if dead => TreeKind::Withered,
+                Season::Spring if other < 0.50 => TreeKind::Blossom,
+                Season::Spring if other < 0.88 => TreeKind::Oak,
+                Season::Summer if other < 0.42 => TreeKind::Cypress,
+                Season::Summer if other < 0.92 => TreeKind::Oak,
+                Season::Fall if other < 0.84 => TreeKind::Maple,
+                Season::Winter if other < 0.86 => TreeKind::Fir,
+                Season::Winter => TreeKind::Withered,
+                _ => TreeKind::Pine,
+            };
+        }
+    }
+    if rng.unit() < terrain::withered(x, z) * 0.85 + 0.05 {
+        TreeKind::Withered
+    } else if rng.unit() < terrain::autumn(x, z) * 0.85 + 0.04 {
+        TreeKind::Maple
+    } else if rng.unit() < 0.5 {
+        TreeKind::Pine
+    } else {
+        TreeKind::Oak
+    }
+}
+
 fn spawn_trees(
     mut commands: Commands,
     materials: Res<Materials>,
     models: Res<Models>,
     graphics: Res<Graphics>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut afar: ResMut<Afar>,
 ) {
+    // The forest is the same in every life, and so is how it looks from afar.
+    let sketched = afar.has_stand_ins();
+    let mut sketches: HashMap<IVec2, [MeshBuilder; 2]> = default();
     const SPACING: f32 = 5.4;
-    let mut rng = Rng::new(7);
-    let rows = (TALL as f32 / SPACING) as i32;
-    // The mainland first, and then the island.
-    let grid = |from: f32, to: f32| {
-        let cols = ((to - from) / SPACING) as i32;
-        (0..cols).flat_map(move |i| (0..rows).map(move |j| (from, i, j)))
+    let mut plant = |rng: &mut Rng, kind: TreeKind, x: f32, z: f32| {
+        let (_, variants) = &models.trees[kind as usize];
+        let model = &variants[rng.index(variants.len())];
+        let scale = rng.range(0.75, 1.25);
+        let turn = Quat::from_rotation_y(rng.range(0.0, TAU));
+        // The roads out of the middle are younger than its woods.
+        if terrain::trodden(x, z) > 0.6 {
+            return;
+        }
+        let at = Transform::from_translation(on_ground(x, z))
+            .with_rotation(turn)
+            .with_scale(Vec3::splat(scale));
+        if !sketched {
+            let sketch = sketches.entry(Afar::square(Vec2::new(x, z))).or_default();
+            sketch[0].stamp(&model.sketch[0], at);
+            sketch[1].stamp(&model.sketch[1], at);
+        }
+        let tree = commands
+            .spawn((
+                Life,
+                Name::new(kind.name()),
+                Choppable::new(kind, model.height * scale),
+                Mesh3d(model.wood.clone()),
+                MeshMaterial3d(materials.bark.clone()),
+                at,
+                RigidBody::Static,
+                Collider::capsule_endpoints(0.33, Vec3::ZERO, Vec3::Y * model.height * 0.6),
+            ))
+            .id();
+        afar.add(Vec2::new(x, z), tree);
+        if let Some(leaves) = &model.leaves {
+            let material = if kind.conifer() { &materials.needles } else { &materials.leaves };
+            for (mesh, kind) in leaves.iter().zip([Leaves::Near, Leaves::Far]) {
+                commands.spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    kind,
+                    graphics.leaves(kind),
+                    ChildOf(tree),
+                ));
+            }
+        }
     };
-    {
-        for (from, i, j) in grid(-256.0, 256.0).chain(grid(CORNER.x, -300.0)) {
-            let x = (i as f32 + rng.range(0.1, 0.9)) * SPACING + from;
-            let z = (j as f32 + rng.range(0.1, 0.9)) * SPACING + CORNER.y;
-            if rng.unit() > terrain::forest(x, z) {
+    let mut rng = Rng::new(7);
+    // The middle of the mainland first, then the island, and then the rest.
+    let grid = |low: Vec2, high: Vec2| {
+        let count = ((high - low) / SPACING).as_ivec2();
+        (0..count.x).flat_map(move |i| (0..count.y).map(move |j| (low, i, j)))
+    };
+    let [low, high] = MIDDLE;
+    let island = Vec2::new(CORNER.x, low.y);
+    let mut spots = |rng: &mut Rng, from: Vec2, to: Vec2, all: bool| {
+        for (from, i, j) in grid(from, to) {
+            let x = (i as f32 + rng.range(0.1, 0.9)) * SPACING + from.x;
+            let z = (j as f32 + rng.range(0.1, 0.9)) * SPACING + from.y;
+            let done = x < high.x && z.abs() < high.y;
+            if rng.unit() > terrain::forest(x, z) || (all && done) {
                 continue;
             }
-            let kind = if rng.unit() < terrain::withered(x, z) * 0.85 + 0.05 {
-                TreeKind::Withered
-            } else if rng.unit() < terrain::autumn(x, z) * 0.85 + 0.04 {
-                TreeKind::Maple
-            } else if rng.unit() < 0.5 {
-                TreeKind::Pine
-            } else {
-                TreeKind::Oak
-            };
-            let (_, variants) = &models.trees[kind as usize];
-            let model = &variants[rng.index(variants.len())];
-            let scale = rng.range(0.75, 1.25);
-            let tree = commands
-                .spawn((
-                    Life,
-                    Name::new(kind.name()),
-                    Choppable::new(kind, model.height * scale),
-                    Mesh3d(model.wood.clone()),
-                    MeshMaterial3d(materials.bark.clone()),
-                    Transform::from_translation(on_ground(x, z))
-                        .with_rotation(Quat::from_rotation_y(rng.range(0.0, TAU)))
-                        .with_scale(Vec3::splat(scale)),
-                    RigidBody::Static,
-                    Collider::capsule_endpoints(0.33, Vec3::ZERO, Vec3::Y * model.height * 0.6),
-                ))
-                .id();
-            if let Some(leaves) = &model.leaves {
-                let material =
-                    if kind == TreeKind::Pine { &materials.needles } else { &materials.leaves };
-                for (mesh, kind) in leaves.iter().zip([Leaves::Near, Leaves::Far]) {
-                    commands.spawn((
-                        Mesh3d(mesh.clone()),
-                        MeshMaterial3d(material.clone()),
-                        kind,
-                        graphics.leaves(kind),
-                        ChildOf(tree),
-                    ));
-                }
-            }
+            let kind = species(rng, x, z);
+            plant(rng, kind, x, z);
+        }
+    };
+    spots(&mut rng, low, high, false);
+    spots(&mut rng, island, Vec2::new(-300.0, high.y), false);
+    spots(
+        &mut rng,
+        Vec2::new(-280.0, CORNER.y),
+        CORNER + Vec2::new(WIDE as f32, TALL as f32),
+        true,
+    );
+    for (square, parts) in sketches {
+        let looks = [&materials.plain, &materials.leaves];
+        for (part, material) in parts.into_iter().zip(looks).filter(|p| !p.0.is_empty()) {
+            let sketch = commands.spawn((
+                Name::new("Distant Trees"),
+                Mesh3d(meshes.add(part.build_plain())),
+                MeshMaterial3d(material.clone()),
+                Visibility::Hidden,
+                NotShadowCaster,
+            ));
+            afar.stand_in(square, sketch.id());
         }
     }
 }
@@ -289,9 +390,29 @@ fn spawn_rocks(
     materials: Res<Materials>,
     models: Res<Models>,
     mut story: ResMut<Story>,
+    mut afar: ResMut<Afar>,
 ) {
+    let mut outer = story.rng.fork(3);
     let rng = &mut story.rng;
     let mut placed = 0;
+    let mut put = |rng: &mut Rng, p: Vec2, ore: bool| {
+        let scale = if ore { rng.range(0.65, 0.9) } else { rng.range(0.5, 1.7) };
+        let shapes = if ore { &models.ores } else { &models.rocks };
+        let squash = Vec3::new(1.0, rng.range(0.6, 0.85), rng.range(0.75, 1.1));
+        let rock = commands.spawn((
+            Life,
+            Name::new(if ore { "Iron Vein" } else { "Boulder" }),
+            Mineable::new(if ore { Item::IronOre } else { Item::Stone }, scale),
+            Mesh3d(shapes[rng.index(shapes.len())].clone()),
+            MeshMaterial3d(materials.stone.clone()),
+            Transform::from_translation(on_ground(p.x, p.y) + Vec3::Y * scale * 0.25)
+                .with_rotation(Quat::from_rotation_y(rng.range(0.0, TAU)))
+                .with_scale(squash * scale),
+            RigidBody::Static,
+            Collider::sphere(0.82),
+        ));
+        afar.add(p, rock.id());
+    };
     while placed < 205 {
         // The first few are ore, one of them always close to the start.
         let ore = placed < 40;
@@ -312,21 +433,29 @@ fn spawn_rocks(
             continue;
         }
         placed += 1;
-        let scale = if ore { rng.range(0.65, 0.9) } else { rng.range(0.5, 1.7) };
-        let shapes = if ore { &models.ores } else { &models.rocks };
-        let squash = Vec3::new(1.0, rng.range(0.6, 0.85), rng.range(0.75, 1.1));
-        commands.spawn((
-            Life,
-            Name::new(if ore { "Iron Vein" } else { "Boulder" }),
-            Mineable::new(if ore { Item::IronOre } else { Item::Stone }, scale),
-            Mesh3d(shapes[rng.index(shapes.len())].clone()),
-            MeshMaterial3d(materials.stone.clone()),
-            Transform::from_translation(on_ground(x, z) + Vec3::Y * scale * 0.25)
-                .with_rotation(Quat::from_rotation_y(rng.range(0.0, TAU)))
-                .with_scale(squash * scale),
-            RigidBody::Static,
-            Collider::sphere(0.82),
-        ));
+        put(rng, p, ore);
+    }
+    // As much for each of the four lands.
+    for season in Season::ALL {
+        let [low, high] = season.bounds();
+        let mut left = 62;
+        while left > 0 {
+            // Miners have settled where the ore is.
+            let ore = left <= 16;
+            let p = if season == Season::Winter && left <= 7 {
+                terrain::MINE.center + Vec2::from_angle(outer.range(0.0, TAU)) * 13.0
+            } else {
+                Vec2::new(outer.range(low.x, high.x), outer.range(low.y, high.y))
+            };
+            let (x, z) = (p.x, p.y);
+            let taken = terrain::built(x, z) > 0.9 || terrain::trodden(x, z) > 0.1;
+            let wet = terrain::height(x, z) < 0.8 || terrain::on_ice(x, z);
+            let hilly = outer.unit() < 0.3 + (1.0 - terrain::normal(x, z).y) * 6.0;
+            if !taken && !wet && hilly && season.share(x, z) > 0.6 {
+                put(&mut outer, p, ore);
+                left -= 1;
+            }
+        }
     }
 }
 
@@ -362,34 +491,59 @@ pub enum Owned {
     Place(u32),
 }
 
-fn scatter_items(mut commands: Commands, models: Res<ItemModels>, mut story: ResMut<Story>) {
+fn scatter_items(
+    mut commands: Commands,
+    models: Res<ItemModels>,
+    mut story: ResMut<Story>,
+    mut afar: ResMut<Afar>,
+) {
+    let mut outer = story.rng.fork(4);
     let rng = &mut story.rng;
     let mainland = [Vec2::new(-195.0, -105.0), Vec2::new(236.0, 105.0)];
     let island = [ISLE.center - 68.0, ISLE.center + 68.0];
-    let mut scatter =
-        |[low, high]: [Vec2; 2], item: Item, count: usize, fits: &dyn Fn(f32, f32) -> bool| {
-            let mut left = count;
-            while left > 0 {
-                let (x, z) = (rng.range(low.x, high.x), rng.range(low.y, high.y));
-                if terrain::built(x, z) > 0.5 || terrain::height(x, z) < 0.5 || !fits(x, z) {
-                    continue;
-                }
-                left -= 1;
-                // They grow in small groups.
-                for _ in 0..1 + rng.index(3) {
-                    let at = on_ground(x + rng.range(-1.2, 1.2), z + rng.range(-1.2, 1.2));
-                    let turn = Quat::from_rotation_y(rng.range(0.0, TAU));
-                    let scale = Vec3::splat(rng.range(0.9, 1.4));
-                    spawn_item(
-                        &mut commands,
-                        &models,
-                        item,
-                        1,
-                        Transform { translation: at, rotation: turn, scale },
-                    );
-                }
+    let mut scatter_with = |rng: &mut Rng,
+                            [low, high]: [Vec2; 2],
+                            item: Item,
+                            count: usize,
+                            fits: &dyn Fn(f32, f32) -> bool| {
+        let mut left = count;
+        while left > 0 {
+            let (x, z) = (rng.range(low.x, high.x), rng.range(low.y, high.y));
+            if terrain::built(x, z) > 0.5 || terrain::height(x, z) < 0.5 || !fits(x, z) {
+                continue;
             }
+            left -= 1;
+            // They grow in small groups.
+            for _ in 0..1 + rng.index(3) {
+                let at = on_ground(x + rng.range(-1.2, 1.2), z + rng.range(-1.2, 1.2));
+                let turn = Quat::from_rotation_y(rng.range(0.0, TAU));
+                let scale = Vec3::splat(rng.range(0.9, 1.4));
+                let at = Transform { translation: at, rotation: turn, scale };
+                let thing = spawn_item(&mut commands, &models, item, 1, at);
+                afar.add(at.translation.xz(), thing);
+            }
+        }
+    };
+    for season in Season::ALL {
+        let (some, many) = (40, 62);
+        let table = match season {
+            Season::Spring => [(Item::Flower, many), (Item::Herb, many), (Item::Berries, some)],
+            Season::Summer => [(Item::Herb, many), (Item::Flower, some), (Item::Berries, many)],
+            Season::Fall => [(Item::Mushroom, many), (Item::Berries, some), (Item::Herb, many)],
+            Season::Winter => [(Item::Berries, many), (Item::Herb, some), (Item::Mushroom, many)],
         };
+        let own = |x: f32, z: f32| {
+            season.share(x, z) > 0.6 && !terrain::on_ice(x, z) && terrain::crop(x, z).is_none()
+        };
+        for (item, count) in table.into_iter().chain([(Item::Stone, some)]) {
+            scatter_with(&mut outer, season.bounds(), item, count, &own);
+        }
+        let wooded = |x: f32, z: f32| own(x, z) && terrain::forest(x, z) > 0.25;
+        scatter_with(&mut outer, season.bounds(), Item::Wood, some, &wooded);
+    }
+    let mut scatter = |land: [Vec2; 2], item, count, fits: &dyn Fn(f32, f32) -> bool| {
+        scatter_with(rng, land, item, count, fits);
+    };
     let wooded = |x: f32, z: f32| terrain::forest(x, z) > 0.4;
     let green = |x: f32, z: f32| terrain::autumn(x, z) < 0.5 && terrain::withered(x, z) < 0.3;
     scatter(mainland, Item::Mushroom, 75, &|x, z| wooded(x, z) && !green(x, z));
@@ -435,6 +589,11 @@ impl Meadow {
                 self.sow(IVec2::new(x, z));
             }
         }
+    }
+
+    /// The next world behind a portal has grass of its own.
+    pub fn forget_beyond(&mut self) {
+        self.bare.retain(|(at, _)| !crate::realm::beyond(at.x));
     }
 
     /// Everything is overgrown again.
@@ -538,6 +697,10 @@ fn grass(cell: IVec2, bare: &[(Vec2, f32)], tufts: usize) -> Option<Mesh> {
     let mut mesh = MeshBuilder::default();
     for _ in 0..tufts {
         let (x, z) = (corner.x + rng.unit() * PATCH, corner.y + rng.unit() * PATCH);
+        if let Some((crop, along)) = terrain::crop(x, z) {
+            sow_crop(&mut mesh, &mut rng, crop, along, on_ground(x, z) - middle);
+            continue;
+        }
         let grassy = terrain::grassy(x, z);
         if rng.unit() > grassy || indoors(x, z) {
             continue;
@@ -568,8 +731,57 @@ fn grass(cell: IVec2, bare: &[(Vec2, f32)], tufts: usize) -> Option<Mesh> {
     (!mesh.is_empty()).then(|| mesh.build_plain())
 }
 
+/// A bit of what is grown in a field. Everything but wheat stands in rows.
+fn sow_crop(m: &mut MeshBuilder, rng: &mut Rng, crop: Crop, along: Vec2, at: Vec3) {
+    let row = |gap: f32, wide: f32| (along.y.rem_euclid(gap) - gap / 2.0).abs() < wide;
+    let mut blade = |rng: &mut Rng, root: Vec3, tip: Vec3, wide: f32, low: Vec3, high: Vec3| {
+        let side = Vec3::new(rng.range(-1.0, 1.0), 0.0, rng.range(-1.0, 1.0)).normalize_or(Vec3::X);
+        let normal = Vec3::new(0.0, 1.0, 0.0);
+        let a = m.vertex(root - side * wide, normal, low, Vec2::ZERO);
+        let b = m.vertex(root + side * wide, normal, low, Vec2::ZERO);
+        let c = m.vertex(tip, normal, high, Vec2::ZERO);
+        m.triangle(a, b, c);
+    };
+    let bright = rng.range(0.8, 1.25);
+    match crop {
+        Crop::Wheat => {
+            for _ in 0..4 {
+                let root = at + Vec3::new(rng.range(-0.14, 0.14), -0.03, rng.range(-0.14, 0.14));
+                let bend = Vec3::new(rng.range(-0.1, 0.16), rng.range(0.62, 0.92), 0.05);
+                let (stalk, ear) = (Vec3::new(0.20, 0.15, 0.05), Vec3::new(0.52, 0.36, 0.11));
+                blade(rng, root, root + bend, 0.017, stalk * bright, ear * bright);
+            }
+        }
+        Crop::Lavender if row(1.7, 0.42) => {
+            for _ in 0..5 {
+                let out = Vec3::new(
+                    rng.range(-0.22, 0.22),
+                    rng.range(0.34, 0.58),
+                    rng.range(-0.22, 0.22),
+                );
+                let (stalk, flower) = (Vec3::new(0.10, 0.12, 0.07), Vec3::new(0.27, 0.13, 0.46));
+                blade(rng, at - Vec3::Y * 0.03, at + out, 0.030, stalk, flower * bright);
+            }
+        }
+        Crop::Vines if row(2.8, 0.30) => {
+            for _ in 0..7 {
+                let from = at
+                    + Vec3::new(rng.range(-0.2, 0.2), rng.range(0.30, 1.35), rng.range(-0.2, 0.2));
+                let leaf = Vec3::new(0.095, 0.155, 0.035) * bright * (0.5 + 0.5 * (from.y - at.y));
+                let to = from + rng.direction() * 0.24;
+                blade(rng, from, to, 0.10, leaf * 0.8, leaf * 1.3);
+            }
+            if rng.unit() < 0.10 {
+                let wood = Vec3::new(0.12, 0.085, 0.055);
+                blade(rng, at - Vec3::Y * 0.1, at + Vec3::Y * 1.5, 0.05, wood, wood);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Turned so that +Z, the front of every building, faces this way.
-fn facing(at: Vec2, way: Vec2) -> Transform {
+pub fn facing(at: Vec2, way: Vec2) -> Transform {
     Transform::from_translation(on_ground(at.x, at.y))
         .with_rotation(Quat::from_rotation_y(way.x.atan2(way.y)))
 }
@@ -683,6 +895,22 @@ fn town() -> impl Iterator<Item = (&'static str, Vec2, Vec2)> {
     street.chain(lanes)
 }
 
+/// Where every house of the middle is, and how wide and deep. The keep isn't
+/// one of them.
+pub fn houses() -> Vec<(Transform, Vec2)> {
+    let mut all = vec![
+        (smithy(), Vec2::new(5.8, 4.8)),
+        (church(), Vec2::new(6.4, 10.8)),
+        (ruin(), Vec2::splat(7.0)),
+    ];
+    all.extend((0..COTTAGES.len()).map(|i| (cottage(i).1, Vec2::new(6.4, 6.0))));
+    all.extend((0..INNS.len()).map(|i| (inn(i), Vec2::new(9.6, 7.8))));
+    all.extend((0..MILLS.len()).map(|i| (mill(i), Vec2::splat(5.0))));
+    all.extend((0..FORSAKEN.len()).map(|i| (forsaken(i), Vec2::new(6.0, 5.4))));
+    all.extend(town().map(|(_, at, way)| (facing(CITY.center + at, way), Vec2::new(5.8, 7.4))));
+    all
+}
+
 /// Whether a point is under a roof, where no grass grows.
 pub fn indoors(x: f32, z: f32) -> bool {
     let p = Vec3::new(x, 0.0, z);
@@ -698,6 +926,7 @@ pub fn indoors(x: f32, z: f32) -> bool {
     INNS.iter().enumerate().any(|(i, s)| s.contains(p) && under(inn(i), 9.6, 7.8))
         || FORSAKEN.iter().enumerate().any(|(i, s)| s.contains(p) && under(forsaken(i), 6.0, 5.4))
         || CITY.contains(p) && under(keep(), 17.0, 19.0)
+        || lands::under_roof(x, z)
 }
 
 /// Just outside the door of each home in the village.
@@ -773,7 +1002,7 @@ fn flicker(
 
 /// The sails of a mill.
 #[derive(Component)]
-struct Sails;
+pub struct Sails;
 
 fn turn_sails(mut sails: Query<&mut Transform, With<Sails>>, time: Res<Time>) {
     for mut sail in &mut sails {
@@ -784,15 +1013,15 @@ fn turn_sails(mut sails: Query<&mut Transform, With<Sails>>, time: Res<Time>) {
 }
 
 /// What is needed to put up buildings.
-struct Builder<'a, 'w, 's> {
-    commands: Commands<'w, 's>,
-    buildings: &'a Buildings,
-    models: &'a Models,
-    materials: &'a Materials,
+pub struct Builder<'a, 'w, 's> {
+    pub commands: Commands<'w, 's>,
+    pub buildings: &'a Buildings,
+    pub models: &'a Models,
+    pub materials: &'a Materials,
 }
 
 impl Builder<'_, '_, '_> {
-    fn put(&mut self, model: &str, title: &'static str, at: Transform) -> Entity {
+    pub fn put(&mut self, model: &str, title: &'static str, at: Transform) -> Entity {
         self.buildings.put(&mut self.commands, self.materials, model, title, at)
     }
 
@@ -801,18 +1030,18 @@ impl Builder<'_, '_, '_> {
     }
 
     /// A fire at one of a building's marked places.
-    fn hearth(&mut self, model: &str, spot: &str, at: Transform, scale: f32, station: Station) {
+    pub fn hearth(&mut self, model: &str, spot: &str, at: Transform, scale: f32, station: Station) {
         let at = self.buildings.spot(model, spot, at).translation;
         self.fire(at, scale, station, f32::INFINITY);
     }
 
     /// One that has to be lit, unless someone was here before.
-    fn cold_hearth(&mut self, model: &str, at: Transform) {
+    pub fn cold_hearth(&mut self, model: &str, at: Transform) {
         let at = self.buildings.spot(model, "hearth", at).translation;
         self.fire(at, 0.55, Station::Fire, 0.0);
     }
 
-    fn campfire(&mut self, at: Vec3) {
+    pub fn campfire(&mut self, at: Vec3) {
         self.put("fire_pit", "Fire Pit", Transform::from_translation(at));
         self.fire(at + Vec3::Y * 0.08, 1.0, Station::Fire, f32::INFINITY);
     }
@@ -889,6 +1118,36 @@ fn build_village(
     }
 }
 
+/// Lights an inn, and puts out what stands in front of it.
+pub fn furnish_inn(b: &mut Builder, candle: &Handle<Mesh>, at: Transform) {
+    b.hearth("inn", "hearth", at, 0.8, Station::Fire);
+    for table in ["table0", "table1"] {
+        let top = b.buildings.spot("inn", table, at) * Vec3::new(0.0, 0.0, 0.1);
+        b.commands.spawn((
+            Name::new("Candle"),
+            Flicker(top.x),
+            Mesh3d(candle.clone()),
+            MeshMaterial3d(b.materials.fire.clone()),
+            Transform::from_translation(top).with_scale(Vec3::splat(0.12)),
+            NotShadowCaster,
+            children![(
+                PointLight {
+                    color: Color::srgb(1.0, 0.62, 0.30),
+                    intensity: 900_000.0,
+                    range: 8.0,
+                    ..default()
+                },
+                Transform::from_xyz(0.0, 6.0, 0.0),
+            )],
+        ));
+    }
+    for (x, z) in [(3.5, 5.0), (4.2, 5.3), (-3.6, 5.1)] {
+        b.put("barrel", "Barrel", at * Transform::from_xyz(x, 0.0, z));
+    }
+    b.put("cart", "Cart", at * Transform::from_xyz(-7.4, 0.0, 2.0));
+    b.put("hay", "Hay", at * Transform::from_xyz(7.6, 0.0, -1.5));
+}
+
 fn build_road(
     commands: Commands,
     buildings: Res<Buildings>,
@@ -901,32 +1160,7 @@ fn build_road(
     for i in 0..2 {
         let at = inn(i);
         b.put("inn", ["The Forest Inn", "The Meadow Inn"][i], at);
-        b.hearth("inn", "hearth", at, 0.8, Station::Fire);
-        for table in ["table0", "table1"] {
-            let top = buildings.spot("inn", table, at) * Vec3::new(0.0, 0.0, 0.1);
-            b.commands.spawn((
-                Name::new("Candle"),
-                Flicker(top.x),
-                Mesh3d(candle.clone()),
-                MeshMaterial3d(materials.fire.clone()),
-                Transform::from_translation(top).with_scale(Vec3::splat(0.12)),
-                NotShadowCaster,
-                children![(
-                    PointLight {
-                        color: Color::srgb(1.0, 0.62, 0.30),
-                        intensity: 900_000.0,
-                        range: 8.0,
-                        ..default()
-                    },
-                    Transform::from_xyz(0.0, 6.0, 0.0),
-                )],
-            ));
-        }
-        for (x, z) in [(3.5, 5.0), (4.2, 5.3), (-3.6, 5.1)] {
-            b.put("barrel", "Barrel", at * Transform::from_xyz(x, 0.0, z));
-        }
-        b.put("cart", "Cart", at * Transform::from_xyz(-7.4, 0.0, 2.0));
-        b.put("hay", "Hay", at * Transform::from_xyz(7.6, 0.0, -1.5));
+        furnish_inn(&mut b, &candle, at);
 
         let at = mill(i);
         b.put("mill", "Windmill", at);

@@ -1272,6 +1272,98 @@ def shrine(k):
     k.beam([(-0.55, 0, 2.05), (0.55, 0, 2.05)], 0.26, 0.24, mat="ashlar", tint=k.tone(0.95))
 
 
+def bridge(k):
+    """A wooden bridge over the river, 23 m along Y, with its ends on the banks."""
+    half = 11.5
+    top = lambda y: 0.12 + 1.15 * (1 - (y / half) ** 2)
+    ys = np.linspace(-half, half, 13)
+    for x in (-1.15, 1.15):
+        for a, b in zip(ys, ys[1:]):
+            k.beam([(x, a, top(a) - 0.16), (x, b, top(b) - 0.16)], 0.20, 0.26, rough=0.01)
+    for y in (-6.6, -2.2, 2.2, 6.6):
+        for x in (-1.2, 1.2):
+            k.beam([(x * 1.12, y, -4.2), (x, y, top(y) - 0.2)], 0.26, bevel=0.25, rough=0.02, tint=k.tone(0.8))
+        k.beam([(-1.5, y, top(y) - 0.38), (1.5, y, top(y) - 0.38)], 0.22)
+        k.beam([(-1.3, y, -1.6), (1.2, y, top(y) - 0.6)], 0.13, tint=k.tone(0.85))
+    n = 74
+    for i in range(n):
+        y = -half + (i + 0.5) * 2 * half / n
+        k.block("oak", (k.rng.normal() * 0.03, y, top(y)), (2.75, 0.285, 0.07), k.rng.normal() * 0.012, k.tone(1.05, 0.2), tilt=(math.atan(-2.3 * y / half**2), 0), rough=0.01)
+    for a, b in zip(ys, ys[1:]):
+        m, tilt = (a + b) / 2, math.atan2(top(b) - top(a), b - a)
+        k.solid((0, m, (top(a) + top(b)) / 2 - 0.06), (2.75, math.hypot(b - a, top(b) - top(a)) + 0.04, 0.2), 0, (tilt, 0))
+        for x in (-1.3, 1.3):
+            k.beam([(x, a, top(a) + 0.95), (x, b, top(b) + 0.95)], 0.10, 0.12, rough=0.01)
+            k.beam([(x, a, top(a) + 0.5), (x, b, top(b) + 0.5)], 0.07, rough=0.01)
+            k.solid((x, m, (top(a) + top(b)) / 2 + 0.5), (0.12, b - a, 1.0), 0, (tilt, 0))
+    for y in ys:
+        for x in (-1.3, 1.3):
+            k.beam([(x, y, top(y) - 0.3), (x, y, top(y) + 1.08)], 0.13, rough=0.01)
+
+
+def mine(k):
+    """The way into a mine: a hole in the rock, held open by timber."""
+    grey = (0.80, 0.80, 0.82)
+    for x, y, z, sx, sy, sz in ((-3.4, 1.6, 1.0, 4.6, 6.0, 5.4), (3.4, 1.8, 0.9, 4.6, 6.4, 5.0), (0, 2.6, 4.2, 7.0, 6.0, 3.6), (0, 5.0, 1.2, 7.0, 5.0, 6.0), (-5.0, -0.4, 0.3, 2.4, 2.2, 2.0), (5.2, 0.0, 0.2, 2.2, 2.0, 1.6)):
+        k.lump("rock", (x, y, z), (sx, sy, sz), k.tone(1.0) * np.array(grey), 0.13)
+    k.solid((-3.0, 2.2, 1.6), (3.3, 5.0, 4.4))
+    k.solid((3.0, 2.2, 1.6), (3.3, 5.0, 4.4))
+    k.solid((0, 3.2, 3.9), (6.4, 5.0, 2.4))
+    k.solid((0, 4.2, 1.6), (5.0, 2.4, 4.0))
+    # It is dark in there.
+    k.block("oak", (0, 2.6, 1.3), (2.8, 0.1, 2.8), 0, (0.015, 0.014, 0.013))
+    for i, y in enumerate((-1.1, 0.4, 1.9)):
+        dark = 1.0 - 0.35 * i
+        for x in (-1.22, 1.22):
+            k.beam([(x * 1.06, y, -0.3), (x, y, 2.35)], 0.27, tint=k.tone(0.8 * dark), rough=0.02, bevel=0.2, solid=True)
+        k.beam([(-1.65, y, 2.45), (1.65, y, 2.45)], 0.30, tint=k.tone(0.85 * dark), rough=0.02, bevel=0.2)
+    for i in range(8):
+        k.beam([(-1.3 + i * 0.37, -1.2, 2.66), (-1.3 + i * 0.37, 2.2, 2.66)], 0.33, 0.07, tint=k.tone(0.6), rough=0.02)
+    for x in (-0.42, 0.42):
+        k.beam([(x, -5.0, 0.07), (x, 2.4, 0.07)], 0.09, 0.09, tint=k.tone(0.55), rough=0.01)
+    for i in range(10):
+        k.block("oak", (0, -4.8 + i * 0.75, 0.03), (1.3, 0.2, 0.06), k.rng.normal() * 0.05, k.tone(0.8), rough=0.02)
+    for i in range(16):
+        s = k.rng.uniform(0.2, 0.55)
+        side = 1 if i % 2 else -1
+        k.lump("rock", (side * k.rng.uniform(1.7, 4.6), k.rng.uniform(-3.4, -1.2), 0.05), (s, s * 0.9, s * 0.7), k.tone(0.9) * np.array(grey), 0.12)
+    k.spot("inside", (0, 0.2, 0))
+
+
+def barrow(k):
+    """A burial mound with a stone doorway in front."""
+    k.lump("rock", (0, 1.0, -0.4), (10.5, 9.0, 6.4), (0.30, 0.31, 0.13), 0.06)
+    k.solid((0, 1.2, 0.6), (6.6, 5.6, 3.6))
+    k.solid((0, 1.2, 0.2), (8.8, 4.2, 2.2))
+    k.solid((0, 1.4, 0.2), (4.6, 7.4, 2.2))
+    for x in (-1.0, 1.0):
+        k.block("rock", (x, -3.25, 0.75), (0.55, 0.8, 2.0), k.rng.normal() * 0.08, k.tone(0.85), rough=0.05, bevel=0.08, solid=True)
+    k.block("rock", (0, -3.25, 1.95), (3.0, 0.95, 0.5), 0.03, k.tone(0.85), rough=0.06, bevel=0.1, solid=True)
+    k.block("rock", (0, -2.85, 0.75), (1.5, 0.3, 1.9), 0, (0.16, 0.15, 0.14), rough=0.04, solid=True)
+    for i in range(18):
+        a = math.tau * i / 18
+        if abs(a - 1.5 * math.pi) < 0.35:
+            continue
+        s = k.rng.uniform(0.4, 0.8)
+        k.lump("rock", (math.cos(a) * 5.0, 1.0 + math.sin(a) * 4.3, 0.05), (s, s, s * 0.9), k.tone(0.75), 0.12)
+
+
+def waterwheel(k):
+    """Turned by the river, about an axle that runs towards -Y, into the mill."""
+    k.beam([(0, 0.7, 0), (0, -5.6, 0)], 0.24, bevel=0.25, tint=k.tone(0.8))
+    for y in (-0.42, 0.42):
+        for i in range(16):
+            a, b = math.tau * i / 16, math.tau * (i + 1) / 16
+            for r in (1.95, 1.45):
+                k.beam([(math.cos(a) * r, y, math.sin(a) * r), (math.cos(b) * r, y, math.sin(b) * r)], 0.10, 0.12, up=(0, 1, 0), tint=k.tone(0.8), rough=0.01)
+        for i in range(4):
+            a = math.pi * i / 4
+            k.beam([(math.cos(a) * 1.9, y, math.sin(a) * 1.9), (-math.cos(a) * 1.9, y, -math.sin(a) * 1.9)], 0.11, up=(0, 1, 0), tint=k.tone(0.85))
+    for i in range(16):
+        a = math.tau * (i + 0.5) / 16
+        k.block("oak", (math.cos(a) * 1.78, 0, math.sin(a) * 1.78), (0.68, 0.92, 0.05), 0, k.tone(0.7), tilt=(0, -a), rough=0.01)
+
+
 ALL = {
     "cottage1": lambda n, p: cottage(n, 1, 5.4, 5.0, preview=p),
     "cottage2": lambda n, p: cottage(n, 2, 6.0, 5.6, 2.45, 0.86, LIME * (0.98, 0.90, 0.74), p),
@@ -1309,6 +1401,10 @@ ALL = {
     "jetty": simple(102, jetty, False),
     "signpost": simple(103, signpost),
     "shrine": simple(104, shrine),
+    "bridge": simple(110, bridge, False),
+    "mine": simple(111, mine),
+    "barrow": simple(112, barrow),
+    "waterwheel": simple(113, waterwheel, False),
     "barrel": simple(105, lambda k: barrel_at(k, 0, 0, 0)),
 }
 

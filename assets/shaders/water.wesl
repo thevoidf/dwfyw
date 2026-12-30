@@ -10,8 +10,8 @@ import bevy_pbr::render::{
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var depths: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var smoothly: sampler;
 
-const MAP: vec2<f32> = vec2<f32>(768.0, 256.0);
-const CORNER: vec2<f32> = vec2<f32>(-512.0, -128.0);
+const MAP: vec2<f32> = vec2<f32>(896.0, 768.0);
+const CORNER: vec2<f32> = vec2<f32>(-512.0, -384.0);
 
 fn hash(p: vec2<f32>) -> f32 {
     return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.547);
@@ -45,7 +45,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let p = in.world_position.xz;
     let t = globals.time;
     let at = ((p - CORNER) * 2.0 + 0.5) / (MAP * 2.0 + 1.0);
-    let depth = textureSampleLevel(depths, smoothly, at, 0.0).r * 8.0;
+    // It is deep everywhere off the map, also below the hills at its edge.
+    let off = max(CORNER - p, p - CORNER - MAP);
+    let beyond = smoothstep(0.0, 6.0, max(off.x, off.y));
+    let depth = mix(textureSampleLevel(depths, smoothly, at, 0.0).r * 8.0, 8.0, beyond);
     let far = distance(view.world_position.xyz, in.world_position.xyz);
     let slope = swell(p, t, 1.0 - smoothstep(20.0, 120.0, far));
     pbr.N = normalize(vec3(-slope.x, 1.0, -slope.y));

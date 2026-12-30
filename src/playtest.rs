@@ -16,17 +16,22 @@ use crate::{
     events::{Director, Event},
     graphics::Graphics,
     hud::on_tab,
-    interact::{Choppable, Health, Lit, Loot, Mineable, Pickup, Target},
+    interact::{Choppable, Health, Hurt, Lit, Loot, Mineable, Pickup, Target},
     items::{Crop, Cut, Garment, Inventory, Item, RECIPES, Slot},
     magic::{Magic, School},
+    map::{Chart, Here, on_map},
     menu::{Choice as Row, Creation, Page, Seed},
-    npc::{self, Npc, Role, Side},
-    people::{CLOTHS, Character},
+    mount::{Mount, Riding, STABLE, gaits},
+    npc::{self, Mind, Npc, Role, Side},
+    people::{CLOTHS, Character, Held},
     places::{Kind, Places},
     player::{Controls, Panel, Player, View},
+    portal::{Passage, Portal},
+    realm::{self, Realm},
     sound::{Heard, Loudness},
     story::Story,
     terrain::{self, CAMP, RUIN, VILLAGE, on_ground},
+    unique::Grade,
     world,
 };
 use avian3d::{
@@ -35,7 +40,10 @@ use avian3d::{
 };
 use bevy::{
     app::ScheduleRunnerPlugin,
-    camera::{ImageRenderTarget, NormalizedRenderTarget, RenderTarget, ShadowLodOrigin},
+    camera::{
+        ImageRenderTarget, NormalizedRenderTarget, RenderTarget, ShadowLodOrigin,
+        visibility::RenderLayers,
+    },
     diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin},
     ecs::system::SystemParam,
     input::{
@@ -101,10 +109,16 @@ pub fn plugin(dir: PathBuf, scenario: &str, show: bool) -> impl Plugin {
         "island" => island(&mut script),
         "hunt" => hunt(&mut script),
         "views" => views(&mut script),
+        "seasons" => seasons(&mut script),
+        "lands" => lands(&mut script),
+        "ride" => ride(&mut script),
+        "sky" => sky(&mut script),
         "graphics" => graphics(&mut script),
+        "portal" => portal(&mut script),
+        "worlds" => worlds(&mut script),
         _ => panic!("unknown scenario {scenario}"),
     }
-    let full = matches!(scenario, "views" | "graphics");
+    let full = matches!(scenario, "views" | "seasons" | "sky" | "graphics" | "worlds");
     let steps = std::sync::Mutex::new(Some(script.0));
     move |app: &mut App| {
         std::fs::create_dir_all(&dir).expect("can't create the screenshot folder");
@@ -130,7 +144,7 @@ pub fn plugin(dir: PathBuf, scenario: &str, show: bool) -> impl Plugin {
         }
         app
             // Nobody wants to listen to all of this.
-            .insert_resource(Loudness(0.0))
+            .insert_resource(Loudness { silent: true, ..default() })
             .insert_resource(Seed(Some(2024)))
             // Wolves would spoil every other script.
             .insert_resource(Wilds::empty())
@@ -166,6 +180,19 @@ struct Lore<'w, 's> {
     boat: Query<'w, 's, (&'static GlobalTransform, &'static Boat)>,
     lit: Query<'w, 's, &'static Pickup, With<Lit>>,
     graphics: ResMut<'w, Graphics>,
+    loud: Res<'w, Loudness>,
+    here: Query<'w, 's, (&'static UiGlobalTransform, &'static ChildOf), With<Here>>,
+    riding: Res<'w, Riding>,
+    passage: ResMut<'w, Passage>,
+    portals: Query<'w, 's, (Entity, &'static Portal, &'static GlobalTransform)>,
+    unseen: Query<'w, 's, &'static GlobalTransform, With<RenderLayers>>,
+    mounts: Query<
+        'w,
+        's,
+        (Entity, &'static Mount, &'static GlobalTransform, &'static LinearVelocity),
+        Without<Player>,
+    >,
+    charts: Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<Chart>>,
 }
 
 /// What a script can see and touch.
@@ -247,7 +274,10 @@ impl Hands<'_, '_> {
     }
 
     fn find(&self, role: Role) -> Option<(Entity, Vec3)> {
-        self.npcs.iter().find(|n| n.1.role == role && !n.4.dead).map(|n| (n.0, n.2.translation))
+        let here = self.at();
+        let all = self.npcs.iter().filter(|n| n.1.role == role && !n.4.dead);
+        all.map(|n| (n.0, n.2.translation))
+            .min_by(|a, b| a.1.distance(here).total_cmp(&b.1.distance(here)))
     }
 
     /// The first thing on the line from a standing person's eyes to someone.
@@ -410,7 +440,12 @@ impl Script {
             h.test.subject = found.map(|f| f.0);
             h.check(found.is_some(), format!("{role:?} is around"));
             if let Some((entity, at)) = found {
-                npc::hold_still(&mut h.npcs.get_mut(entity).unwrap().1);
+                // Nor may anybody nearby step in between.
+                for (_, mut npc, place, _, _) in &mut h.npcs {
+                    if place.translation.distance(at) < 5.0 {
+                        npc::hold_still(&mut npc);
+                    }
+                }
                 // Stand on the side that is most likely to be open ground.
                 let center = terrain::SITES
                     .into_iter()
@@ -432,7 +467,8 @@ impl Script {
         });
         self.tap(KeyCode::KeyE);
         self.once(move |h| {
-            let ok = h.controls.panel == Panel::Talk;
+            let with = h.talk.0.as_ref().map(|talk| talk.npc);
+            let ok = h.controls.panel == Panel::Talk && with == h.test.subject;
             h.check(ok, format!("talking to {role:?}"));
             if !ok {
                 let at = h.subject_at().unwrap_or_default();
@@ -892,6 +928,7 @@ fn potions(s: &mut Script) {
         (Panel::Items, "6-items"),
         (Panel::Magic, "7-magic"),
         (Panel::Journal, "8-journal"),
+        (Panel::Map, "9-map"),
     ] {
         s.wait(0.1);
         s.once(move |h| h.check(h.controls.panel == tab, format!("{tab:?} has its own tab")));
@@ -917,7 +954,7 @@ fn potions(s: &mut Script) {
         h.check(ok, "stronger, faster and tougher");
         h.keys.press(KeyCode::KeyW);
     });
-    s.shot("9-buffs");
+    s.shot("10-buffs");
     s.once(|h| h.test.count = (h.at().x * 100.0) as u32);
     s.wait(1.0);
     s.once(|h| {
@@ -940,11 +977,11 @@ fn potions(s: &mut Script) {
     }
     s.tap(KeyCode::Tab);
     let church = world::church();
-    s.look_into(church * Vec3::new(0.0, 0.0, 9.1), church * Vec3::new(0.0, 0.0, 7.9), "10-flasks");
+    s.look_into(church * Vec3::new(0.0, 0.0, 9.1), church * Vec3::new(0.0, 0.0, 7.9), "11-flasks");
     // The menu while playing.
     s.tap(KeyCode::Escape);
     s.wait(0.3);
-    s.shot("11-paused");
+    s.shot("12-paused");
     s.once(|h| {
         let ok = !h.controls.captured && h.creation.page == Page::Front;
         h.check(ok, "Esc opens the menu");
@@ -953,19 +990,35 @@ fn potions(s: &mut Script) {
     s.tap(KeyCode::Enter);
     s.tap(KeyCode::Enter);
     s.wait(0.2);
-    s.shot("12-paused-keys");
+    s.shot("13-paused-keys");
     s.once(|h| h.check(h.creation.page == Page::Keys, "it shows the keybindings"));
     s.tap(KeyCode::Escape);
     s.tap(KeyCode::ArrowDown);
     s.tap(KeyCode::ArrowLeft);
     s.wait(0.2);
-    s.shot("12-paused-settings");
+    s.shot("14-paused-settings");
     s.once(|h| {
         let ok = h.creation.page == Page::Settings && *h.lore.graphics == Graphics::Medium;
         h.check(ok, "turned the graphics down");
     });
     s.click(1);
     s.once(|h| h.check(*h.lore.graphics == Graphics::High, "clicked to turn them up again"));
+    s.tap(KeyCode::ArrowDown);
+    s.tap(KeyCode::Enter);
+    for _ in 0..3 {
+        s.tap(KeyCode::ArrowLeft);
+    }
+    s.click(1);
+    s.tap(KeyCode::ArrowRight);
+    s.wait(0.2);
+    s.shot("15-paused-sound");
+    s.once(|h| {
+        let (fx, ambience) = (h.lore.loud.fx, h.lore.loud.ambience);
+        let ok = h.creation.page == Page::Sound && (fx, ambience) == (7, 1);
+        h.check(ok, format!("FX are at {fx} and ambience at {ambience}"));
+    });
+    s.tap(KeyCode::Escape);
+    s.once(|h| h.check(h.creation.page == Page::Settings, "Esc goes back to the settings"));
     s.tap(KeyCode::Escape);
     s.once(|h| {
         let ok = !h.controls.captured && h.creation.page == Page::Front;
@@ -1193,6 +1246,16 @@ fn arms(s: &mut Script) {
             npc.foe = None;
             health.now = health.max;
         }
+        // They may be far away by now, and behind a tree.
+        if let (Some(foe), Some(at)) = (foe, h.subject_at()) {
+            let sides = (0..12).map(|i| Quat::from_rotation_y(i as f32 * PI / 6.0) * Vec3::X * 6.0);
+            let stand = |side: Vec3| on_ground(at.x + side.x, at.z + side.z);
+            let mut clear =
+                sides.map(stand).filter(|p| h.blocker(*p + Vec3::Y * 1.5, at) == Some(foe));
+            if let Some(feet) = clear.next() {
+                h.put(feet);
+            }
+        }
     });
     let mut full = 0.0;
     s.until(move |h, t| {
@@ -1209,9 +1272,9 @@ fn arms(s: &mut Script) {
         h.aim(at + Vec3::Y * 0.15);
         // Draw for a second, then let go.
         if t % 1.6 < 1.2 {
-            h.mouse.press(MouseButton::Right);
+            h.mouse.press(MouseButton::Left);
         } else {
-            h.mouse.release(MouseButton::Right);
+            h.mouse.release(MouseButton::Left);
         }
         if h.test.row != 99 && t > 1.0 {
             h.test.row = 99;
@@ -1220,7 +1283,7 @@ fn arms(s: &mut Script) {
         }
         let hit = health < full - 8.0;
         if hit || t > 12.0 {
-            h.mouse.release(MouseButton::Right);
+            h.mouse.release(MouseButton::Left);
             let left = h.bag.count(Item::Arrow);
             h.check(hit && left < 20, format!("hit with an arrow, {left} are left"));
         }
@@ -1362,7 +1425,7 @@ fn sounds(s: &mut Script) {
             h.check((4..12).contains(&steps), format!("{steps} footsteps on {name}"));
             let ground = h.lore.heard.underfoot;
             h.check(surface.is_none() || ground == surface, format!("they sound like {ground:?}"));
-            let [wind, rustle, birds, sea] = h.lore.heard.around;
+            let [wind, rustle, birds, sea, _] = h.lore.heard.around;
             println!("  wind {wind:.2}, leaves {rustle:.2}, birds {birds:.2}, sea {sea:.2}");
             let ok = match name {
                 "the beach" => sea > 0.35 && birds < 0.2,
@@ -1586,7 +1649,7 @@ fn fight(s: &mut Script) {
         let ok = *h.screen.get() == Screen::Menu && h.story.journal.is_empty();
         h.check(ok, "back at the start with a clean slate");
         let people = h.npcs.iter().count();
-        h.check((60..95).contains(&people), format!("{people} people in the new world"));
+        h.check((180..260).contains(&people), format!("{people} people in the new world"));
     });
 }
 
@@ -1948,11 +2011,15 @@ fn looks(s: &mut Script) {
         s.wait(0.4);
         for (i, name) in names.into_iter().enumerate() {
             let shoots = item.weapon().is_some_and(|w| w.style.ammo().is_some());
-            let button = if shoots { MouseButton::Right } else { MouseButton::Left };
+            let button = MouseButton::Left;
             s.once(move |h| {
                 h.test.count = h.bag.count(Item::Arrow) + h.bag.count(Item::Quarrel);
                 h.mouse.press(button);
             });
+            if item == Item::Bow && i == 0 {
+                s.wait(0.35);
+                s.shot("4-bow-half");
+            }
             s.wait(if shoots { 0.9 } else { 0.25 + 0.12 * i as f32 });
             s.shot(name);
             s.once(move |h| {
@@ -2062,6 +2129,23 @@ fn moves(s: &mut Script) {
     });
     s.shot("4-block");
     s.once(|h| h.npcs.get_mut(h.test.subject.unwrap()).unwrap().4.blocking = false);
+    // Drawing a bow, from the side. A guard who isn't an `Npc` does nothing else.
+    s.once(|h| {
+        let (here, at) = (h.at(), h.subject_at().unwrap());
+        let guard = h.test.subject.unwrap();
+        h.npcs.get_mut(guard).unwrap().4.face((here - at).cross(Vec3::Y));
+        h.commands.entity(guard).insert(Held(Some(Item::Bow))).remove::<Npc>();
+    });
+    for (draw, name) in
+        [(0.05, "4-draw-a"), (0.5, "4-draw-b"), (1.0, "4-draw-c"), (0.0, "4-draw-d")]
+    {
+        s.once(move |h| {
+            let mut guard = h.commands.entity(h.test.subject.unwrap());
+            guard.entry::<Character>().and_modify(move |mut body| body.draw = draw);
+        });
+        s.wait(0.7);
+        s.shot(name);
+    }
     // The same through the player's own eyes.
     s.once(|h| {
         h.bag.add(Item::IronSword, 1);
@@ -2738,6 +2822,8 @@ fn hunt(s: &mut Script) {
     for (species, what, names) in [
         (Species::Wolf, "wolf", ["5-wolf", "6-wolf-biting", "7-wolf-dead"]),
         (Species::Lion, "lion", ["8-lion", "9-lion-striking", "10-lion-dead"]),
+        (Species::BlackWolf, "black wolf", ["12-black", "13-black-biting", "14-black-dead"]),
+        (Species::Bear, "bear", ["15-bear", "16-bear-striking", "17-bear-dead"]),
     ] {
         // It would rather have a deer, if one is closer.
         s.once(|h| {
@@ -2792,7 +2878,7 @@ fn hunt(s: &mut Script) {
     s.once(move |h| {
         h.bag.add(Item::RawMeat, 2);
         h.bag.add(Item::Wood, 3);
-        for species in Species::ALL {
+        for species in Species::WILD {
             h.bag.add(Item::Pelt(species), 1);
         }
         h.bag.add(Item::Antlers, 1);
@@ -2872,6 +2958,397 @@ fn views(s: &mut Script) {
     }
 }
 
+/// Who lives in the four lands, what waits there, and getting across the river.
+fn lands(s: &mut Script) {
+    for (site, role, count, name) in [
+        (&terrain::ORCHARD, Role::Innkeeper, 6, "1-orchard"),
+        (&terrain::ABBEY, Role::Priest, 2, "2-abbey"),
+        (&terrain::MARKET, Role::Merchant, 10, "3-market"),
+        (&terrain::HARBOUR, Role::Merchant, 3, "4-harbour"),
+        (&terrain::MANOR, Role::Noble, 2, "5-manor"),
+        (&terrain::HUNTERS, Role::Smith, 6, "6-hunters"),
+        (&terrain::MINERS, Role::Innkeeper, 6, "7-miners"),
+        (&terrain::HOSPICE, Role::Priest, 2, "8-hospice"),
+    ] {
+        s.until(move |h, t| {
+            let from = site.center + Vec2::new(-0.35, 0.1) * site.radius;
+            if t < 0.1 {
+                h.put(on_ground(from.x, from.y));
+            }
+            h.aim(site.ground() + Vec3::Y * 2.0);
+            t > 1.6
+        });
+        s.shot(name);
+        s.once(move |h| {
+            let near = |at: Vec3| at.xz().distance(site.center) < site.radius + 8.0;
+            let folk = h.npcs.iter().filter(|n| near(n.2.translation) && !n.4.dead);
+            let roles: Vec<Role> = folk.map(|n| n.1.role).collect();
+            let ok = roles.len() >= count && roles.contains(&role);
+            h.check(ok, format!("{name} has {} people, one a {role:?}", roles.len()));
+        });
+    }
+    for (site, name) in [
+        (&terrain::STONES, "9-stones"),
+        (&terrain::COVE, "10-cove"),
+        (&terrain::BARROWS, "11-barrows"),
+        (&terrain::SUNKEN, "12-sunken"),
+        (&terrain::RING, "13-ring"),
+        (&terrain::OLD_KEEP, "14-keep"),
+    ] {
+        s.until(move |h, t| {
+            if t < 0.1 {
+                h.put(on_ground(site.center.x - 11.0, site.center.y + 3.0));
+            }
+            h.player.single_mut().unwrap().4.now = 100.0;
+            h.aim(site.ground() + Vec3::Y);
+            t > 1.2
+        });
+        s.shot(name);
+        s.once(move |h| {
+            let place = h.lore.places.all.iter().find(|p| p.at.xz() == site.center);
+            let group = place.map(|p| p.group);
+            let there = h.npcs.iter().filter(|n| Some(n.1.group) == group && !n.4.dead).count();
+            h.check(there >= 3, format!("{there} wait at {name}"));
+        });
+    }
+    // Over the river without getting wet.
+    s.once(|h| {
+        let at = terrain::BRIDGE + Vec2::Y * 14.0;
+        h.put(on_ground(at.x, at.y));
+        h.keys.press(KeyCode::KeyW);
+    });
+    let mut lowest = f32::MAX;
+    s.until(move |h, t| {
+        h.player.single_mut().unwrap().4.now = 100.0;
+        let far = terrain::BRIDGE - Vec2::Y * 40.0;
+        h.aim(on_ground(far.x, far.y) + Vec3::Y * 1.7);
+        lowest = lowest.min(h.at().y);
+        let over = h.at().z < terrain::BRIDGE.y - 14.0;
+        if over || t > 14.0 {
+            h.keys.release_all();
+            h.check(over && lowest > 0.9, format!("crossed the bridge, never below {lowest:.1} m"));
+            return true;
+        }
+        false
+    });
+    s.shot("15-across");
+    // The map knows where that is, and where the others are.
+    s.once(|h| h.controls.panel = Panel::Map);
+    for (site, name) in [
+        (None, "16-map-river"),
+        (Some(&terrain::HARBOUR), "17-map-harbour"),
+        (Some(&terrain::HOSPICE), "18-map-hospice"),
+        (Some(&terrain::ISLE), "19-map-island"),
+    ] {
+        s.once(move |h| {
+            if let Some(site) = site {
+                h.put(site.ground());
+            }
+        });
+        s.wait(0.2);
+        s.once(move |h| {
+            let (arrow, parent) = h.lore.here.single().unwrap();
+            let map = h.lore.charts.get(parent.parent()).unwrap();
+            let shown = map.1.affine().inverse().transform_point2(arrow.translation);
+            let shown = shown / map.0.size() + 0.5;
+            let off = (shown - on_map(h.at().xz())).length();
+            h.check(off < 0.01, format!("{name}: the arrow is {:.1}% off", off * 100.0));
+        });
+        s.shot(name);
+    }
+    s.once(|h| h.controls.panel = Panel::None);
+    s.wait(0.5);
+}
+
+/// Points of the road from the village to the city, as in `art/land.py`.
+const ROAD: [Vec2; 8] = [
+    Vec2::new(-116.0, -3.0),
+    Vec2::new(-92.0, 3.0),
+    Vec2::new(-66.0, 2.0),
+    Vec2::new(-40.0, -8.0),
+    Vec2::new(-14.0, -6.0),
+    Vec2::new(16.0, 6.0),
+    Vec2::new(44.0, 4.0),
+    Vec2::new(66.0, -2.0),
+];
+
+/// Rides a donkey and a horse, and flies on a dragon.
+fn ride(s: &mut Script) {
+    let find = |h: &Hands, species: Species| {
+        let mount = h.lore.mounts.iter().find(|m| m.1.species == species).unwrap();
+        (mount.0, mount.2.translation(), mount.3.0)
+    };
+    s.once(|h| {
+        let count = h.lore.mounts.iter().count();
+        h.check(count == 3, format!("{count} mounts are waiting"));
+    });
+    // Walks up to one and gets on.
+    let mount = |s: &mut Script, species: Species, side: Vec2, name: &'static str| {
+        s.once(move |h| {
+            let at = find(h, species).1.xz() + side;
+            h.put(on_ground(at.x, at.y));
+        });
+        s.until(move |h, t| {
+            h.aim(find(h, species).1);
+            t > 1.2
+        });
+        s.shot(name);
+        s.once(move |h| {
+            let ok = h.target.0 == Some(find(h, species).0);
+            h.check(ok, format!("the {species:?} is within reach"));
+        });
+        s.tap(KeyCode::KeyE);
+        s.wait(0.3);
+        s.once(move |h| {
+            let ok = h.lore.riding.on == Some(find(h, species).0);
+            h.check(ok && h.player.single().unwrap().1.seated, format!("sits on the {species:?}"));
+        });
+    };
+    // Rides on for a while, and checks how fast that goes.
+    let gallop = |s: &mut Script, species: Species, to: Vec2, hurry: bool, name: &'static str| {
+        s.once(move |h| {
+            h.keys.press(KeyCode::KeyW);
+            if hurry {
+                h.keys.press(KeyCode::ShiftLeft);
+            }
+        });
+        let mut best = 0.0f32;
+        s.until(move |h, t| {
+            // Along the road, where nothing is in the way.
+            let at = h.at().xz();
+            let next =
+                ROAD.into_iter().find(|p| p.x > at.x + 7.0).filter(|_| species == Species::Horse);
+            let to = next.unwrap_or(to);
+            h.aim(on_ground(to.x, to.y) + Vec3::Y * 2.0);
+            best = best.max(find(h, species).2.xz().length());
+            if t > 2.8 {
+                let wanted = gaits(species, false)[hurry as usize];
+                let ok = (wanted * 0.8..wanted * 1.05).contains(&best);
+                h.check(ok, format!("{species:?} makes {best:.1} of {wanted} m/s"));
+                let apart = find(h, species).1.distance(h.at());
+                h.check(apart < 1.2, format!("still in the saddle, {apart:.2} m off"));
+                return true;
+            }
+            false
+        });
+        s.shot(name);
+        s.once(|h| h.keys.release_all());
+    };
+    let east = Vec2::new(-20.0, 5.0);
+    mount(s, Species::Donkey, Vec2::new(-1.6, 1.4), "1-donkey");
+    s.shot("2-on-the-donkey");
+    s.tap(KeyCode::KeyV);
+    gallop(s, Species::Donkey, east, false, "3-donkey-walks");
+    gallop(s, Species::Donkey, east, true, "4-donkey-runs");
+    s.wait(1.5);
+    s.tap(KeyCode::KeyE);
+    s.wait(0.6);
+    s.once(move |h| {
+        let feet = h.at().y - 0.9;
+        let ground = terrain::height(h.at().x, h.at().z);
+        let body = h.player.single().unwrap().1;
+        let ok = h.lore.riding.on.is_none() && !body.seated && (feet - ground).abs() < 0.3;
+        h.check(ok, "got off, and stands beside it");
+    });
+    s.shot("5-got-off");
+    s.tap(KeyCode::KeyV);
+    mount(s, Species::Horse, Vec2::new(-1.4, 2.0), "6-horse");
+    s.shot("7-on-the-horse");
+    gallop(s, Species::Horse, east, false, "8-horse-trots");
+    s.tap(KeyCode::KeyV);
+    gallop(s, Species::Horse, east, true, "9-horse-gallops");
+    s.wait(1.5);
+    s.once(|h| {
+        let me = h.player_id.single().unwrap();
+        h.commands.write_message(Hurt { push: 9.0, ..Hurt::new(me, me, 5.0) });
+    });
+    s.wait(0.3);
+    s.once(move |h| {
+        let apart = find(h, Species::Horse).1.distance(h.at());
+        let ok = apart < 1.1 && h.player.single().unwrap().1.seated;
+        h.check(ok, "a blow doesn't throw anyone off");
+    });
+    // From the front, standing still.
+    s.until(move |h, t| {
+        let (_, at, _) = find(h, Species::Horse);
+        h.aim(at - Vec3::X * 20.0 + Vec3::Z * 12.0 + Vec3::Y * 1.0);
+        t > 1.0
+    });
+    s.shot("10-from-ahead");
+    s.tap(KeyCode::KeyE);
+    s.wait(0.4);
+    s.tap(KeyCode::KeyV);
+    mount(s, Species::Dragon, Vec2::new(-2.6, 2.6), "11-dragon");
+    s.shot("12-on-the-dragon");
+    s.tap(KeyCode::KeyV);
+    // From the side.
+    s.until(move |h, t| {
+        let (_, at, _) = find(h, Species::Dragon);
+        h.aim(at + Vec3::new(6.0, 0.2, -12.0));
+        t > 1.0
+    });
+    s.shot("13-dragon-with-rider");
+    gallop(s, Species::Dragon, Vec2::new(80.0, -30.0), false, "14-dragon-walks");
+    s.once(|h| h.keys.press(KeyCode::Space));
+    s.wait(1.1);
+    s.shot("15-taking-off");
+    s.wait(2.6);
+    s.once(move |h| {
+        h.keys.release_all();
+        let (_, at, _) = find(h, Species::Dragon);
+        let high = at.y - terrain::height(at.x, at.z);
+        h.check(high > 15.0, format!("{high:.0} m up"));
+    });
+    s.tap(KeyCode::KeyE);
+    s.once(|h| {
+        let ok = h.lore.riding.on.is_some();
+        h.check(ok, "nobody gets off in the air");
+        h.keys.press(KeyCode::KeyW);
+        h.keys.press(KeyCode::ShiftLeft);
+    });
+    let city = terrain::CITY.center;
+    s.until(move |h, t| {
+        let level = h.at().y;
+        h.aim(Vec3::new(city.x, level, city.y));
+        t > 2.4
+    });
+    s.shot("16-over-the-city");
+    s.once(|h| {
+        let at = h.at();
+        h.aim(at + Vec3::new(0.0, -1.5, -10.0));
+    });
+    s.shot("16-turning");
+    s.once(move |h| {
+        let speed = find(h, Species::Dragon).2.length();
+        h.check(speed > 20.0, format!("the dragon flies at {speed:.1} m/s"));
+        let flaps = h.lore.heard.flaps;
+        h.check(flaps > 2, format!("heard {flaps} beats of its wings"));
+    });
+    // Out over everything, as far as it goes.
+    s.until(move |h, t| {
+        let level = h.at().y;
+        h.aim(Vec3::new(300.0, level + 3.0, -300.0));
+        h.player.single_mut().unwrap().4.now = 100.0;
+        t > 11.0
+    });
+    s.once(|h| {
+        let at = h.at();
+        h.check(at.x < 370.0 && at.z > -370.0 && at.y < 90.0, format!("stays on the map: {at:.0}"));
+        h.keys.release(KeyCode::ShiftLeft);
+    });
+    s.shot("17-winter-from-above");
+    s.tap(KeyCode::KeyV);
+    s.until(move |h, t| {
+        let level = h.at().y;
+        h.aim(Vec3::new(200.0, level - 6.0, -206.0));
+        t > 2.0
+    });
+    s.shot("18-from-the-saddle");
+    s.tap(KeyCode::KeyV);
+    // Down again on firm ground.
+    s.once(|h| {
+        h.keys.release_all();
+        h.keys.press(KeyCode::ControlLeft);
+    });
+    s.until(move |h, t| h.lore.mounts.iter().all(|m| !m.1.flying) || t > 14.0);
+    s.once(|h| h.keys.release_all());
+    s.wait(1.0);
+    s.once(|h| {
+        let ok = h.lore.mounts.iter().all(|m| !m.1.flying);
+        h.check(ok, "the dragon landed");
+    });
+    s.shot("19-landed");
+    s.tap(KeyCode::KeyE);
+    s.wait(0.6);
+    s.once(|h| h.check(h.lore.riding.on.is_none(), "got off the dragon"));
+    s.shot("20-beside-the-dragon");
+    // They wait where they are left.
+    s.once(move |h| {
+        let far = find(h, Species::Dragon).1.xz().distance(STABLE[2].1);
+        h.check(far > 60.0, format!("it stays here, {far:.0} m from the castle"));
+    });
+    s.wait(0.3);
+}
+
+/// The same as `views` for the four lands around the middle.
+fn seasons(s: &mut Script) {
+    let at = |x: f32, z: f32| on_ground(x, z) + Vec3::Y * 1.7;
+    for (name, from, to) in [
+        ("01-pass", at(-80.0, -120.0), at(-88.0, -160.0)),
+        ("02-orchard", at(-94.0, -178.0), at(-112.0, -215.0)),
+        ("03-river", at(-138.0, -246.0), at(-150.0, -276.0)),
+        ("04-stones", at(-151.0, -314.0), at(-150.0, -332.0)),
+        ("05-abbey", at(-40.0, -214.0), at(-28.0, -192.0)),
+        ("06-market", at(-128.0, 184.0), at(-112.0, 222.0)),
+        ("07-fields", at(-112.0, 196.0), at(-60.0, 196.0)),
+        ("08-harbour", at(-184.0, 262.0), at(-215.0, 285.0)),
+        ("09-manor", at(-30.0, 262.0), at(-10.0, 292.0)),
+        ("10-cove", at(-60.0, 300.0), at(-90.0, 312.0)),
+        ("11-hunters", at(138.0, 174.0), at(148.0, 215.0)),
+        ("12-barrows", at(242.0, 264.0), at(252.0, 290.0)),
+        ("13-bog", at(112.0, 276.0), at(112.0, 306.0)),
+        ("14-ring", at(298.0, 194.0), at(318.0, 206.0)),
+        ("15-miners", at(176.0, -188.0), at(210.0, -204.0)),
+        ("16-mine", at(158.0, -276.0), at(146.0, -298.0)),
+        ("17-lake", at(246.0, -238.0), at(286.0, -250.0)),
+        ("18-keep", at(280.0, -307.0), at(304.0, -328.0)),
+        ("19-hospice", at(308.0, -84.0), at(324.0, -66.0)),
+        ("20-heights", at(250.0, -300.0), at(212.0, -206.0)),
+    ] {
+        s.once(move |h| h.put(from - Vec3::Y * 1.7));
+        s.until(move |h, t| {
+            h.player.single_mut().unwrap().4.now = 100.0;
+            h.aim(to);
+            t > 2.0
+        });
+        s.once(move |h| time_it(h, name));
+        s.shot(name);
+    }
+}
+
+/// Frame times from the back of a dragon, where most of the map is in view.
+fn sky(s: &mut Script) {
+    let dragon =
+        |h: &Hands| h.lore.mounts.iter().find(|m| m.1.species == Species::Dragon).unwrap().0;
+    s.once(|h| {
+        let at = STABLE[2].1 + Vec2::new(-2.6, 2.6);
+        h.put(on_ground(at.x, at.y));
+    });
+    s.until(move |h, t| {
+        let at = STABLE[2].1;
+        h.aim(on_ground(at.x, at.y) + Vec3::Y * 1.3);
+        t > 1.2
+    });
+    s.tap(KeyCode::KeyE);
+    s.tap(KeyCode::KeyV);
+    s.once(|h| h.keys.press(KeyCode::Space));
+    s.wait(1.0);
+    s.once(|h| h.keys.release_all());
+    for (name, from, to) in [
+        ("1-city", Vec3::new(120.0, 45.0, 30.0), Vec3::new(192.0, 10.0, 0.0)),
+        ("2-forest", Vec3::new(60.0, 50.0, 10.0), Vec3::new(-100.0, 10.0, 20.0)),
+        ("3-spring", Vec3::new(-60.0, 80.0, -100.0), Vec3::new(-140.0, 10.0, -260.0)),
+        ("4-fall", Vec3::new(180.0, 80.0, 90.0), Vec3::new(220.0, 10.0, 260.0)),
+        ("5-everything", Vec3::new(360.0, 85.0, -360.0), Vec3::new(-100.0, 0.0, 100.0)),
+    ] {
+        s.once(move |h| {
+            let id = dragon(h);
+            h.commands.entity(id).insert(Transform::from_translation(from));
+        });
+        s.until(move |h, t| {
+            h.player.single_mut().unwrap().4.now = 100.0;
+            h.aim(to);
+            t > 3.0
+        });
+        s.once(move |h| {
+            let up = h.lore.mounts.iter().any(|m| m.1.flying) && h.at().distance(from) < 12.0;
+            h.check(up, format!("hovers for {name}"));
+            time_it(h, name);
+        });
+        s.shot(name);
+    }
+}
+
 /// The same views with every graphics setting, and how fast they are.
 fn graphics(s: &mut Script) {
     let at = |x: f32, z: f32| on_ground(x, z) + Vec3::Y * 1.7;
@@ -2895,6 +3372,301 @@ fn graphics(s: &mut Script) {
             s.once(move |h| time_it(h, name));
             s.shot(name);
         }
+    }
+}
+
+/// Has a portal open, goes there and steps through.
+fn step_through(s: &mut Script, seed: u64, before: Option<&'static str>) {
+    s.once(move |h| h.lore.passage.force = Some(seed));
+    s.until(move |h, t| {
+        let there = h.lore.portals.iter().any(|p| p.1.seed == Some(seed));
+        if t > 8.0 {
+            h.check(false, "a portal opens");
+        }
+        there || t > 8.0
+    });
+    s.wait(1.6);
+    enter_portal(s, true, before);
+    s.once(move |h| {
+        let there = realm::beyond(h.at().x) && h.lore.passage.inside.is_some();
+        h.check(there, "stepped through into another world");
+        calm(h);
+    });
+}
+
+/// Nobody there takes notice of the player.
+fn calm(h: &mut Hands) {
+    for (_, mut npc, ..) in &mut h.npcs {
+        if npc.role == Role::Strange {
+            (npc.calm, npc.foe) = (true, None);
+            npc::hold_still(&mut npc);
+        }
+    }
+}
+
+fn enter_portal(s: &mut Script, away: bool, picture: Option<&'static str>) {
+    let gate = move |h: &Hands| {
+        let all = h.lore.portals.iter().filter(|p| p.1.seed.is_some() == away);
+        let near = |p: &GlobalTransform| p.translation().distance(h.at());
+        let all = all.min_by(|a, b| near(b.2).total_cmp(&near(a.2)));
+        all.map(|p| (p.0, p.2.compute_transform()))
+    };
+    s.once(move |h| {
+        let Some((_, at)) = gate(h) else { return h.check(false, "there is a portal") };
+        let far = if picture.is_some() { 6.5 } else { 1.9 };
+        let p = at.translation + at.rotation * Vec3::new(0.0, 0.0, far);
+        h.put(on_ground(p.x, p.z));
+    });
+    let look = move |h: &mut Hands, t: f32| {
+        if let Some((_, at)) = gate(h) {
+            h.aim(at.translation + Vec3::Y * 1.7);
+        }
+        t > 1.0
+    };
+    s.until(look);
+    if let Some(name) = picture {
+        s.shot(name);
+        s.once(move |h| {
+            if let Some((_, at)) = gate(h) {
+                let p = at.translation + at.rotation * Vec3::Z * 1.9;
+                h.put(on_ground(p.x, p.z));
+            }
+        });
+        s.until(look);
+    }
+    s.once(move |h| {
+        let ok = h.target.0.is_some() && h.target.0 == gate(h).map(|g| g.0);
+        h.check(ok, "the portal is within reach");
+    });
+    s.tap(KeyCode::KeyE);
+    s.until(|h, t| t > 0.7 && h.lore.passage.dark() < 0.02 || t > 12.0);
+}
+
+/// Into another world with a friend, past those who live there, to the chest
+/// at the end and back. And then in again, to die there.
+fn portal(s: &mut Script) {
+    const SEED: u64 = 11;
+    // One is there from the start, and another opens whenever its time is up.
+    for turn in 0..4 {
+        s.once(move |h| {
+            if turn > 0 {
+                h.lore.passage.wait = 0.0;
+            }
+        });
+        s.wait(2.0);
+        s.once(|h| {
+            let left = h.lore.passage.wait;
+            h.check((580.0..=600.0).contains(&left), format!("{left:.0} s until the next portal"));
+            let all: Vec<Vec3> = h.lore.portals.iter().map(|p| p.2.translation()).collect();
+            h.check(all.len() == 1, format!("{} portal is open, at {all:.0?}", all.len()));
+        });
+    }
+    s.once(|h| h.lore.passage.force = Some(SEED));
+    s.wait(2.0);
+    s.once(|h| {
+        // Someone from the village comes along.
+        let gate = h.lore.portals.iter().next().map(|p| p.2.translation());
+        let (friend, _) = h.find(Role::Villager).unwrap();
+        h.test.subject = Some(friend);
+        let mut npc = h.npcs.get_mut(friend).unwrap().1;
+        (npc.side, npc.mind) = (Side::Friend, Mind::Follow);
+        h.check(gate.is_some(), "a portal has opened");
+        let at = gate.unwrap_or_default() + Vec3::new(3.0, 1.2, 3.0);
+        h.commands.entity(friend).insert(Transform::from_translation(at));
+        h.controls.panel = Panel::Map;
+    });
+    s.wait(0.4);
+    s.shot("1-map");
+    s.once(|h| h.controls.panel = Panel::None);
+    enter_portal(s, true, Some("2-portal"));
+    s.once(move |h| {
+        let there = realm::beyond(h.at().x) && h.lore.passage.inside.is_some();
+        h.check(there, "stepped through into another world");
+        calm(h);
+        let friend = h.subject_at().unwrap_or_default().distance(h.at());
+        h.check(friend < 6.0, format!("a friend came along, {friend:.1} m away"));
+        let hidden = h.lore.unseen.iter().filter(|t| realm::beyond(t.translation().x)).count();
+        let far = h.lore.unseen.iter().count() - hidden;
+        h.check(hidden == 0 && far > 100, format!("{hidden} hidden here, {far} at home"));
+        h.keys.press(KeyCode::KeyW);
+    });
+    s.shot("3-arrival");
+    s.wait(1.2);
+    s.once(move |h| {
+        h.keys.release_all();
+        let feet = h.at() - Vec3::Y * 0.9;
+        let off = feet.y - terrain::height(feet.x, feet.z);
+        let far = feet.xz().distance(Realm::new(SEED).start().xz());
+        h.check(off.abs() < 0.4 && far > 1.5, format!("walks {far:.1} m on the new ground"));
+        let count = h.npcs.iter().filter(|n| n.1.role == Role::Strange).count();
+        h.check((6..=16).contains(&count), format!("{count} beings live there"));
+        h.controls.panel = Panel::Map;
+    });
+    s.wait(0.3);
+    s.shot("4-map-inside");
+    s.once(|h| h.controls.panel = Panel::None);
+    // One of them attacks.
+    s.once(|h| {
+        let me = h.player_id.single().unwrap();
+        let (one, at) = h.find(Role::Strange).unwrap();
+        h.test.subject = Some(one);
+        h.npcs.get_mut(one).unwrap().1.enrage(me);
+        let path = Realm::new(SEED).path;
+        let near = path.iter().min_by(|a, b| a.distance(at).total_cmp(&b.distance(at)));
+        h.put(*near.unwrap() + Vec3::X * 0.3);
+        h.player.single_mut().unwrap().4.now = 100.0;
+    });
+    s.until(|h, t| {
+        if let Some(at) = h.subject_at() {
+            h.aim(at);
+        }
+        h.player.single().unwrap().4.now < 100.0 || t > 14.0
+    });
+    s.once(|h| {
+        let left = h.player.single().unwrap().4.now;
+        h.check(left < 100.0, format!("it strikes, and leaves {left:.0} health"));
+    });
+    s.shot("5-attack");
+    s.once(|h| {
+        let me = h.player_id.single().unwrap();
+        let all: Vec<Entity> =
+            h.npcs.iter().filter(|n| n.1.role == Role::Strange).map(|n| n.0).collect();
+        for who in all {
+            h.commands.write_message(Hurt::new(who, me, 900.0));
+        }
+        let end = h.lore.passage.inside.as_ref().unwrap().end;
+        h.put(end);
+    });
+    s.wait(1.5);
+    s.once(|h| {
+        let left = h.npcs.iter().filter(|n| n.1.role == Role::Strange && !n.4.dead).count();
+        h.check(left == 0, "all of them can die");
+    });
+    let chest = |h: &Hands| {
+        let mut all = h.loot.iter().filter(|l| l.3.as_str() == "Chest from Elsewhere");
+        all.next().map(|l| l.1.translation).unwrap_or_default()
+    };
+    s.once(move |h| {
+        let (end, at) = (h.lore.passage.inside.as_ref().unwrap().end, chest(h));
+        h.put(at + (end - at).with_y(0.0).normalize() * 1.5);
+    });
+    s.press_e_at(move |h| chest(h) + Vec3::Y * 0.3);
+    s.wait(0.2);
+    s.shot("6-chest");
+    s.tap(KeyCode::KeyF);
+    s.once(|h| {
+        let strange =
+            |item: &Item| matches!(item, Item::Unique(u) if u.grade == Grade::Otherworldly);
+        let found: Vec<Item> = h.bag.iter().map(|i| i.0).filter(strange).collect();
+        h.check(found.len() == 2, "took what can't be found anywhere else");
+        for item in &found {
+            println!("  {}: {}", item.name(), item.about());
+        }
+        let arm = found.into_iter().find(|item| item.weapon().is_some());
+        h.bag.equipped = arm;
+    });
+    s.wait(0.8);
+    s.shot("7-in-hand");
+    enter_portal(s, false, Some("8-way-back"));
+    s.once(|h| {
+        let here = h.at();
+        let ok = !realm::beyond(here.x) && h.lore.passage.inside.is_none();
+        h.check(ok, format!("back in the main world at {here:.0}"));
+        let off = here.y - 0.9 - terrain::height(here.x, here.z);
+        h.check(off.abs() < 0.5, format!("stands on the ground, {off:.2} m off"));
+        let left = h.npcs.iter().filter(|n| realm::beyond(n.2.translation.x)).count();
+        h.check(left == 0, "nobody is left behind");
+        let friend = h.npcs.iter().find(|n| n.1.mind == Mind::Follow);
+        let far = friend.map_or(f32::MAX, |n| n.2.translation.distance(here));
+        h.check(far < 8.0, format!("the friend is back too, {far:.1} m away"));
+    });
+    s.shot("9-back");
+    s.wait(2.0);
+    s.once(|h| {
+        let open = h.lore.portals.iter().count();
+        h.check(open == 0, "the portal is gone");
+        h.check(h.lore.unseen.is_empty(), "the main world can be seen again");
+    });
+    // Whoever dies there leaves nothing of it to the next life.
+    step_through(s, 5, None);
+    s.once(|h| {
+        let me = h.player_id.single().unwrap();
+        h.commands.write_message(Hurt::new(me, me, 5000.0));
+    });
+    s.until(|h, t| *h.screen.get() == Screen::Dead || t > 6.0);
+    s.wait(1.0);
+    s.shot("10-died-there");
+    s.tap(KeyCode::Enter);
+    s.wait(1.0);
+    s.once(|h| {
+        let menu = *h.screen.get() == Screen::Menu;
+        let gone = h.npcs.iter().all(|n| n.1.role != Role::Strange);
+        h.check(menu && gone && h.lore.passage.inside.is_none(), "the next life starts afresh");
+    });
+    s.shot("11-menu");
+}
+
+/// What several worlds look like, and how fast they are.
+fn worlds(s: &mut Script) {
+    for seed in 2..=5u64 {
+        let name = |what: &str| -> &'static str { format!("{seed}-{what}").leak() };
+        step_through(s, seed, None);
+        let [a, b, c, d] = ["a-arrival", "b-way", "c-being", "d-end"].map(name);
+        s.wait(1.0);
+        s.once(move |h| {
+            let realm = Realm::new(seed);
+            println!("{seed}: {}, {:?}, flooded: {}", realm.name, realm.shape, realm.flooded);
+            time_it(h, a);
+        });
+        s.shot(a);
+        s.once(move |h| {
+            let path = Realm::new(seed).path;
+            h.put(path[path.len() * 2 / 5]);
+        });
+        let mut goal = None;
+        s.until(move |h, t| {
+            // Working it out takes longer than drawing a picture.
+            let goal = goal.get_or_insert_with(|| {
+                let path = Realm::new(seed).path;
+                path[path.len() * 3 / 5] + Vec3::Y * 2.5
+            });
+            h.aim(*goal);
+            t > 2.0
+        });
+        s.once(move |h| time_it(h, b));
+        s.shot(b);
+        s.once(|h| {
+            let (one, at) = h.find(Role::Strange).unwrap();
+            h.test.subject = Some(one);
+            let far = 2.0 + 2.6 * h.npcs.get(one).unwrap().4.size.half;
+            let p = at + Vec3::new(0.6, 0.0, 0.8) * far;
+            h.put(on_ground(p.x, p.z));
+        });
+        s.until(|h, t| {
+            if let Some(at) = h.subject_at() {
+                h.aim(at + Vec3::Y * 0.2);
+            }
+            t > 1.6
+        });
+        s.once(|h| {
+            let npc = h.npcs.get(h.test.subject.unwrap()).unwrap().1;
+            println!("  {}", npc.name);
+        });
+        s.shot(c);
+        s.once(move |h| {
+            let path = Realm::new(seed).path;
+            h.put(path[path.len() - 15]);
+        });
+        s.until(move |h, t| {
+            let end = h.lore.passage.inside.as_ref().unwrap().end;
+            h.aim(end + Vec3::Y * 2.0);
+            t > 2.0
+        });
+        s.once(move |h| time_it(h, d));
+        s.shot(d);
+        enter_portal(s, false, None);
+        s.once(|h| h.check(!realm::beyond(h.at().x), "back again"));
+        s.wait(1.8);
     }
 }
 

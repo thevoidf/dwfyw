@@ -5,6 +5,7 @@ use crate::{
     Layer, Life, Screen,
     interact::{Afflict, Ailments, Burst, Harm, Health, Hurt},
     items::Inventory,
+    mount::Riding,
     npc::{Npc, Side},
     people::Character,
     player::{Controls, Notices, Player, PlayerSystems},
@@ -238,7 +239,7 @@ impl Spell {
     }
 
     pub fn price(self) -> u32 {
-        [45, 80, 150, 280][self.grade as usize]
+        [45, 80, 150, 280, 700][self.grade as usize]
     }
 }
 
@@ -416,6 +417,7 @@ fn travel(
     mut commands: Commands,
     mut bolts: Query<(Entity, &mut Bolt, &mut Transform), Without<Character>>,
     people: Query<(Entity, &Character, &Transform, Option<&Npc>)>,
+    riding: Res<Riding>,
     space: SpatialQuery,
     mut hurt: MessageWriter<Hurt>,
     mut afflict: MessageWriter<Afflict>,
@@ -427,7 +429,7 @@ fn travel(
         let step = working.speed * time.delta_secs();
         bolt.age += time.delta_secs();
         let filter = SpatialQueryFilter::from_mask([Layer::World, Layer::Person])
-            .with_excluded_entities([bolt.by]);
+            .with_excluded_entities([bolt.by, riding.on.unwrap_or(bolt.by)]);
         let hit = space.cast_shape(
             &Collider::sphere(0.12),
             at.translation.real(),

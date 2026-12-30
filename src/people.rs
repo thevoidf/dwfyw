@@ -99,8 +99,12 @@ pub struct Character {
     guard: f32,
     /// Sitting on something. They don't walk or fall then.
     pub seated: bool,
+    /// Which way what they ride is turned. Only their head turns freely then.
+    pub riding: Option<Quat>,
     /// Walks with stiff arms, as the dead do.
     pub undead: bool,
+    /// Seconds left of being half frozen.
+    pub chill: f32,
 }
 
 impl Character {
@@ -178,6 +182,9 @@ impl Character {
 
     /// What their hands do while they wait to fight.
     pub fn waiting(&self) -> Stance {
+        if self.style.ammo().is_some() {
+            return Stance::shooting(self.style, 0.0);
+        }
         Stance::new(self.fighting, self.blow, None)
     }
 }
@@ -190,11 +197,18 @@ pub struct Rig {
     pub body: Entity,
     joints: [Entity; BONES],
     /// What they hold hangs from this.
-    hand: Entity,
+    pub hand: Entity,
     pub bones: Skeleton,
     pose: Pose,
     /// How much of a fighting stance they are in, 0..1.
     ready: f32,
+}
+
+impl Rig {
+    /// What moves with one of their bones.
+    pub fn joint(&self, bone: usize) -> Entity {
+        self.joints[bone]
+    }
 }
 
 /// Someone's body in all its versions, from close by to far away.
@@ -417,8 +431,8 @@ fn show_held(
         character.alert = 0.0;
         character.guard = 0.0;
         let mut hand = commands.entity(rig.hand);
-        match held.0 {
-            Some(item) => hand.insert(models.get(item)),
+        match held.0.and_then(|item| models.in_hand(item)) {
+            Some(model) => hand.insert(model),
             None => hand.remove::<(Mesh3d, MeshMaterial3d<StandardMaterial>)>(),
         };
     }
@@ -474,7 +488,7 @@ fn step_ahead(
     (hit.normal.y > 0.9 && rise > least).then_some(rise)
 }
 
-fn walk(
+pub fn walk(
     mut people: Query<(&mut Character, &mut Transform, &mut LinearVelocity, &Collider)>,
     mover: MoveAndSlide,
     space: SpatialQuery,
@@ -484,6 +498,9 @@ fn walk(
     let dt = time.delta_secs();
     for (mut person, mut transform, mut velocity, collider) in &mut people {
         let jump = std::mem::take(&mut person.jump);
+        if person.chill > 0.0 {
+            person.chill -= dt;
+        }
         let Size { half, radius } = person.size;
         if person.beast && !person.dead {
             let goal = Quat::from_rotation_y(person.yaw);
@@ -500,6 +517,7 @@ fn walk(
             continue;
         }
         let wish = if person.dead { Vec3::ZERO } else { person.wish };
+        let wish = if person.chill > 0.0 { wish * 0.4 } else { wish };
         // What is longer than it is wide would get stuck on everything.
         let upright;
         let (collider, rotation) = if person.beast {
@@ -649,7 +667,14 @@ fn animate(
             rig.ready = 0.0;
             rig.pose.blend(&fallen(on_the_back), ease(7.0));
         } else {
-            body.rotation = body.rotation.slerp(Quat::from_rotation_y(person.yaw), ease(18.0));
+            body.rotation = match person.riding {
+                Some(turn) => turn,
+                None => body.rotation.slerp(Quat::from_rotation_y(person.yaw), ease(18.0)),
+            };
+            let astride = person.riding.map(|turn| {
+                let ahead = turn * Vec3::NEG_Z;
+                angle_between((-ahead.x).atan2(-ahead.z), person.yaw)
+            });
             body.translation.y = STANDS;
             let gait = Gait {
                 stride: person.stride,
@@ -657,6 +682,7 @@ fn animate(
                 way,
                 grounded: person.grounded,
                 seated: person.seated,
+                astride,
                 undead: person.undead,
                 idle: time.elapsed_secs() * 1.1 + rig.body.index_u32() as f32,
             };

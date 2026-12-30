@@ -5,6 +5,7 @@ use crate::{
     Life, Screen,
     interact::{Ailments, Health, InteractSystems, Target},
     items::{Inventory, Item, Station},
+    lands,
     npc::Npc,
     people::Character,
     player::{Controls, Notices, Panel, Player},
@@ -165,7 +166,7 @@ fn act(
                 let after_me = npc.foe == Some(me) && far < 25.0;
                 !other.dead && (after_me || npc.hostile() && far < 11.0)
             });
-            let inn = terrain::INNS.iter().any(|inn| inn.contains(here));
+            let inn = terrain::INNS.iter().any(|inn| inn.contains(here)) || lands::at_an_inn(here);
             if danger {
                 notices.push("You can't sleep with enemies about");
             } else if inn && !bag.take(Item::Coin, 5) {
@@ -215,7 +216,7 @@ fn rest(
     if body.dead {
         return;
     }
-    let sitting = if body.seated { 1.5 } else { 0.0 };
+    let sitting = if body.seated && body.riding.is_none() { 1.5 } else { 0.0 };
     let vigour = if bag.warded(Power::Vigour) { 0.7 } else { 0.0 };
     if sitting + vigour > 0.0 {
         health.heal((sitting + vigour) * time.delta_secs());

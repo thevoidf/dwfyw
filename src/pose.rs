@@ -3,7 +3,7 @@
 
 use crate::{
     body::{BONES, PALM, Skeleton, bone},
-    items::{Item, Style},
+    items::{BOW_TIP, Item, Style},
     terrain::smoothstep,
 };
 use bevy::prelude::*;
@@ -541,14 +541,13 @@ impl Stance {
         self.step = self.step.lerp(step, far);
     }
 
-    /// Drawing a bow or aiming a crossbow.
+    /// Drawing a bow or aiming a crossbow. The left hand is on the string.
     pub fn shooting(style: Style, draw: f32) -> Self {
         let (up, ahead) = (Vec3::Y, Vec3::NEG_Z);
-        let pull = smoothstep(0.0, 1.0, draw);
         let (right, left) = if style == Style::Crossbow {
             (Vec3::new(0.11, 1.42, -0.26), Vec3::new(0.09, 1.40, -0.50))
         } else {
-            (Vec3::new(0.10, 1.44, -0.56), Vec3::new(0.05, 1.46, -0.36 + 0.32 * pull))
+            (BOW_HAND, BOW_HAND + nock(draw))
         };
         let grip = |at| Some(Grip { at, blade: up, edge: ahead });
         Self {
@@ -593,6 +592,21 @@ impl Stance {
     }
 }
 
+const BOW_HAND: Vec3 = Vec3::new(0.10, 1.44, -0.56);
+
+/// How far a bow is bent, 0..1, for how long it was drawn.
+pub fn pull(draw: f32) -> f32 {
+    smoothstep(0.0, 1.0, draw)
+}
+
+/// Where an arrow sits on the string, as seen from the hand that holds the bow.
+pub fn nock(draw: f32) -> Vec3 {
+    Vec3::new(0.0, ARROW_REST.y, BOW_TIP.z + 0.36 * pull(draw))
+}
+
+/// Where it lies against the bow, just above the fist.
+pub const ARROW_REST: Vec3 = Vec3::new(-0.024, 0.05, 0.0);
+
 /// What the legs and everything else do when nobody is fighting.
 pub struct Gait {
     pub stride: f32,
@@ -602,6 +616,8 @@ pub struct Gait {
     pub way: Vec2,
     pub grounded: bool,
     pub seated: bool,
+    /// On the back of an animal, and how far their head is turned aside.
+    pub astride: Option<f32>,
     pub undead: bool,
     /// Runs on, and is different for everyone.
     pub idle: f32,
@@ -615,6 +631,23 @@ impl Gait {
         let breath = self.idle.sin();
         let turn = &mut pose.turn;
         let arms = bone::ARMS;
+        if let Some(aside) = self.astride {
+            // Knees apart, feet in the stirrups and hands on the reins.
+            for (i, side) in [-1.0f32, 1.0].into_iter().enumerate() {
+                let leg = bone::LEGS[i];
+                turn[leg] = xz(0.92, side * 0.52);
+                turn[leg + 1] = xz(-1.05, -side * 0.30);
+                turn[leg + 2] = x(0.22);
+                turn[arms[i]] = xz(0.36 + 0.01 * breath, side * 0.06);
+                turn[arms[i] + 1] = Quat::from_euler(EulerRot::YXZ, side * 0.42, 1.15, 0.0);
+            }
+            // The faster they go, the more they lean forward.
+            pose.bend(0.0, 0.06 + 0.02 * self.speed.min(12.0) + 0.015 * breath);
+            self.glance(&mut pose);
+            pose.turn[bone::HEAD] =
+                Quat::from_rotation_y(aside.clamp(-1.1, 1.1)) * pose.turn[bone::HEAD];
+            return pose;
+        }
         if self.seated {
             for (i, side) in [-1.0f32, 1.0].into_iter().enumerate() {
                 let leg = bone::LEGS[i];
@@ -808,6 +841,7 @@ mod tests {
                     way: Vec2::Y,
                     grounded: true,
                     seated: false,
+                    astride: None,
                     undead: false,
                     idle: 0.0,
                 };

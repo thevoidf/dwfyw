@@ -53,6 +53,16 @@ impl MeshBuilder {
         self.indices.extend([a, b, c]);
     }
 
+    /// Adds a copy of another one.
+    pub fn stamp(&mut self, other: &Self, at: Transform) {
+        let first = self.positions.len() as u32;
+        self.positions.extend(other.positions.iter().map(|&p| at * p));
+        self.normals.extend(other.normals.iter().map(|&n| at.rotation * n));
+        self.colors.extend_from_slice(&other.colors);
+        self.uvs.extend_from_slice(&other.uvs);
+        self.indices.extend(other.indices.iter().map(|i| i + first));
+    }
+
     /// Without tangents, for materials that have no normal map.
     pub fn build_plain(self) -> Mesh {
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
@@ -260,10 +270,28 @@ pub enum TreeKind {
     Oak,
     Maple,
     Withered,
+    /// A fruit tree in flower.
+    Blossom,
+    Cypress,
+    /// A fir under snow.
+    Fir,
 }
 
 impl TreeKind {
-    pub const ALL: [Self; 4] = [Self::Pine, Self::Oak, Self::Maple, Self::Withered];
+    pub const ALL: [Self; 7] = [
+        Self::Pine,
+        Self::Oak,
+        Self::Maple,
+        Self::Withered,
+        Self::Blossom,
+        Self::Cypress,
+        Self::Fir,
+    ];
+
+    /// Whether it has needles, and one trunk from bottom to top.
+    pub fn conifer(self) -> bool {
+        matches!(self, Self::Pine | Self::Cypress | Self::Fir)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -271,6 +299,9 @@ impl TreeKind {
             Self::Oak => "Oak",
             Self::Maple => "Maple",
             Self::Withered => "Withered Tree",
+            Self::Blossom => "Apple Tree",
+            Self::Cypress => "Cypress",
+            Self::Fir => "Snowy Fir",
         }
     }
 
@@ -293,7 +324,27 @@ impl TreeKind {
             Vec3::new(0.600, 0.380, 0.090),
             Vec3::new(0.330, 0.190, 0.080),
         ];
+        const BLOSSOM: &[Vec3] = &[
+            Vec3::new(0.720, 0.430, 0.500),
+            Vec3::new(0.780, 0.570, 0.610),
+            Vec3::new(0.760, 0.660, 0.650),
+            Vec3::new(0.600, 0.310, 0.400),
+            Vec3::new(0.200, 0.290, 0.070),
+        ];
+        const CYPRESS: &[Vec3] = &[
+            Vec3::new(0.050, 0.092, 0.040),
+            Vec3::new(0.066, 0.112, 0.044),
+            Vec3::new(0.082, 0.118, 0.048),
+        ];
+        const FIR: &[Vec3] = &[
+            Vec3::new(0.600, 0.660, 0.730),
+            Vec3::new(0.400, 0.460, 0.500),
+            Vec3::new(0.085, 0.130, 0.100),
+        ];
         match self {
+            Self::Blossom => BLOSSOM,
+            Self::Cypress => CYPRESS,
+            Self::Fir => FIR,
             Self::Pine => PINE,
             Self::Oak => OAK,
             Self::Maple => MAPLE,
@@ -307,6 +358,8 @@ pub struct TreeModel {
     pub leaves: Option<Mesh>,
     /// The same crown with fewer leaves, for a distance.
     pub far_leaves: Option<Mesh>,
+    /// The least that still looks like it: wood, and leaves.
+    pub sketch: [MeshBuilder; 2],
     pub height: f32,
 }
 
@@ -315,16 +368,18 @@ pub fn tree(kind: TreeKind, rng: &mut Rng) -> TreeModel {
     let mut wood = MeshBuilder::default();
     let mut leaves = MeshBuilder::default();
     let height = match kind {
-        TreeKind::Pine => rng.range(11.0, 16.0),
+        TreeKind::Pine | TreeKind::Fir => rng.range(11.0, 16.0),
+        TreeKind::Cypress => rng.range(9.0, 13.0),
+        TreeKind::Blossom => rng.range(5.5, 7.5),
         TreeKind::Withered => rng.range(6.0, 9.0),
         _ => rng.range(8.0, 11.0),
     };
     let bark = if kind == TreeKind::Withered { DEAD_BARK } else { BARK };
-    let trunk_height = if kind == TreeKind::Pine { height * 0.97 } else { height * 0.68 };
+    let trunk_height = if kind.conifer() { height * 0.97 } else { height * 0.68 };
     let radius = |t: f32| 0.29 * (1.0 - t).powf(0.75) + 0.03;
 
     let segments = 7;
-    let bend = if kind == TreeKind::Pine { 0.05 } else { 0.20 };
+    let bend = if kind.conifer() { 0.05 } else { 0.20 };
     let mut trunk = vec![Vec3::NEG_Y * 0.5, Vec3::Y * 0.35];
     let mut radii = vec![0.50, 0.32];
     for i in 1..=segments {
@@ -344,20 +399,27 @@ pub fn tree(kind: TreeKind, rng: &mut Rng) -> TreeModel {
     };
 
     match kind {
-        TreeKind::Pine => {
+        TreeKind::Pine | TreeKind::Cypress | TreeKind::Fir => {
+            let slim = kind == TreeKind::Cypress;
             let tiers = 17;
             for tier in 0..tiers {
                 let t = 0.13 + 0.86 * tier as f32 / (tiers - 1) as f32;
-                let reach = (1.0 - t).powf(0.8) * 3.1 + 0.35;
+                let reach = if slim {
+                    // A flame, thickest some way up.
+                    0.35 + 0.95 * (1.0 - t).powf(0.6) * (t * 4.0).min(1.0)
+                } else {
+                    (1.0 - t).powf(0.8) * 3.1 + 0.35
+                };
                 let start = on_trunk(t);
                 let turn = rng.range(0.0, TAU);
                 // The lowest branches are often dead stubs.
-                let bare = tier < 3 && rng.unit() < 0.6;
+                let bare = tier < 3 && rng.unit() < 0.6 && !slim;
                 for i in 0..6 {
                     let angle = turn + i as f32 / 6.0 * TAU + rng.range(-0.3, 0.3);
                     let out =
                         Vec3::new(angle.cos(), rng.range(-0.38, -0.12), angle.sin()).normalize();
-                    let length = reach * rng.range(0.75, 1.1);
+                    let out = if slim { (out + Vec3::Y * 1.5).normalize() } else { out };
+                    let length = reach * rng.range(0.75, 1.1) * if slim { 1.5 } else { 1.0 };
                     if bare || i % 2 == 0 {
                         let end = start + out * length * 0.6;
                         wood.limb(&[start, end], &[radius(t) * 0.22 + 0.01, 0.006], 4, bark);
@@ -390,7 +452,7 @@ pub fn tree(kind: TreeKind, rng: &mut Rng) -> TreeModel {
                 );
             }
         }
-        TreeKind::Oak | TreeKind::Maple => {
+        TreeKind::Oak | TreeKind::Maple | TreeKind::Blossom => {
             leaves.crown(
                 on_trunk(1.0) + Vec3::Y * 0.6,
                 Vec3::new(1.5, 1.3, 1.5),
@@ -413,7 +475,43 @@ pub fn tree(kind: TreeKind, rng: &mut Rng) -> TreeModel {
             }
         }
     }
+    let mut stick = MeshBuilder::default();
+    stick.limb(&[trunk[1], trunk[4], on_trunk(1.0)], &[0.34, 0.2, 0.04], 4, bark);
+    if kind == TreeKind::Withered {
+        for i in 0..7 {
+            let from = on_trunk(0.35 + 0.09 * i as f32);
+            let out = Quat::from_rotation_y(i as f32 * 2.4) * Vec3::new(1.0, 0.75, 0.0);
+            stick.limb(&[from, from + out * (1.7 - 0.13 * i as f32)], &[0.09, 0.02], 3, bark);
+        }
+    }
+    let sketch = if kind.conifer() {
+        // Needles are too thin to be seen from so far away.
+        let slim = kind == TreeKind::Cypress;
+        for tier in 0..if slim { 1 } else { 4 } {
+            let (low, tall, wide) = if slim {
+                (0.10, 0.92, 1.0)
+            } else {
+                (0.14 + 0.2 * tier as f32, 0.34, 2.5 - 0.58 * tier as f32)
+            };
+            let color = kind.palette().iter().sum::<Vec3>() / 3.0 * (0.62 + 0.10 * tier as f32);
+            let tip = on_trunk(0.0) + Vec3::Y * height * (low + tall);
+            for i in 0..6 {
+                let [a, b] = [i, i + 1].map(|i| {
+                    let out = Quat::from_rotation_y(i as f32 / 6.0 * TAU) * Vec3::X;
+                    (out * wide + Vec3::Y * height * low, (out + Vec3::Y * 0.7).normalize())
+                });
+                let a = stick.vertex(a.0, a.1, color * 0.8, Vec2::ZERO);
+                let b = stick.vertex(b.0, b.1, color * 0.8, Vec2::ZERO);
+                let c = stick.vertex(tip, Vec3::Y, color * 1.2, Vec2::ZERO);
+                stick.triangle(a, b, c);
+            }
+        }
+        [stick, MeshBuilder::default()]
+    } else {
+        [stick, leaves.thinned().thinned()]
+    };
     TreeModel {
+        sketch,
         wood: wood.build(),
         far_leaves: (!leaves.is_empty()).then(|| leaves.thinned().build_plain()),
         leaves: (!leaves.is_empty()).then(|| leaves.build_plain()),

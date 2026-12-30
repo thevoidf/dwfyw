@@ -302,7 +302,7 @@ impl Scene<'_> {
                 "Please don't step over the ash.",
             ]).into(),
             // Nobody gets as far as this with them.
-            Role::Zombie | Role::Skeleton | Role::Pirate | Role::Captain | Role::Beast(_) => {
+            Role::Zombie | Role::Strange | Role::Skeleton | Role::Pirate | Role::Captain | Role::Beast(_) => {
                 "Hhhhh.".into()
             }
             Role::Townsfolk => self.story.pick(&[
@@ -1226,7 +1226,7 @@ fn choose(
             }
             Effect::Learn(spell) => {
                 if out.magic.learn(spell) {
-                    out.notices.push(format!("You learn {}. Right click casts it", spell.name()));
+                    out.notices.push(format!("You learn {}. Q casts it", spell.name()));
                 }
             }
             Effect::Ambush => out.ambush.spring_trap = true,

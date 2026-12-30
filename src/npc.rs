@@ -3,6 +3,7 @@
 use crate::{
     Layer, Life, Screen,
     beast::{self, Species},
+    body,
     brew::Brew,
     buildings::Buildings,
     dialogue::{Talk, stock},
@@ -12,6 +13,7 @@ use crate::{
     people::{self, BodySystems, Character, Hair, Held, Look, Outfit, Rig, Size, angle_between},
     player::{Notices, Player},
     ranged::{ARROW_SPEED, Loose, QUARREL_SPEED, lead},
+    realm::{Breed, Build},
     story::{Fate, Quest, Stage, Story, is_woman, life_story},
     terrain::{self, CAMP, VILLAGE, on_ground},
     textures::Materials,
@@ -19,7 +21,7 @@ use crate::{
     world::{self, WorldReset},
 };
 use avian3d::{math::*, prelude::*};
-use bevy::{mesh::skinning::SkinnedMeshInverseBindposes, prelude::*};
+use bevy::{light::NotShadowCaster, mesh::skinning::SkinnedMeshInverseBindposes, prelude::*};
 use std::f32::consts::TAU;
 
 pub fn plugin(app: &mut App) {
@@ -40,6 +42,8 @@ pub enum Side {
     /// The faiths in the woods, who are only for themselves.
     Cult,
     Pirate,
+    /// Whatever lives behind portals.
+    Strange,
     /// Animals that hunt.
     Beast,
     /// Animals that are hunted.
@@ -103,6 +107,8 @@ pub enum Role {
     /// Leads the pirates.
     Captain,
     Skeleton,
+    /// From the other side of a portal.
+    Strange,
     Beast(Species),
 }
 
@@ -121,6 +127,7 @@ impl Role {
         match self {
             Self::Zombie => Some("It only groans"),
             Self::Skeleton => Some("It only rattles"),
+            Self::Strange => Some("It says something that isn't a word"),
             Self::Pirate | Self::Captain => Some("They only talk to each other"),
             Self::Beast(species) if species.hunts() => Some("It shows you its teeth"),
             Self::Beast(_) => Some("It looks right through you"),
@@ -159,6 +166,8 @@ pub struct Npc {
     pub spell: Option<Spell>,
     /// Teeth and claws, for those who have no hands.
     pub claws: Option<Weapon>,
+    /// How fast they run at people, if that isn't as usual.
+    pace: Option<f32>,
 }
 
 /// What someone wears, which can all be taken once they are dead.
@@ -258,8 +267,10 @@ impl Npc {
 
     /// Out for blood, and not only for one person's.
     pub fn hostile(&self) -> bool {
-        matches!(self.side, Side::Bandit | Side::Undead | Side::Cult | Side::Pirate | Side::Beast)
-            && !self.calm
+        matches!(
+            self.side,
+            Side::Bandit | Side::Undead | Side::Cult | Side::Pirate | Side::Beast | Side::Strange
+        ) && !self.calm
     }
 }
 
@@ -269,8 +280,8 @@ pub const CAMP_GANG: u32 = 2;
 pub const CITY: u32 = 3;
 /// People living along the road. They only look after themselves.
 pub const WAYSIDE: u32 = 4;
-/// Groups from here on belong to random events.
-pub const FIRST_EVENT_GROUP: u32 = 10;
+/// The numbers in between are those of `lands.rs`. Groups from here on belong to random events.
+pub const FIRST_EVENT_GROUP: u32 = 20;
 /// From here on, to animals.
 pub const FIRST_WILD_GROUP: u32 = 50_000;
 /// And from here on, to places in the woods.
@@ -357,10 +368,92 @@ impl Spawner<'_, '_, '_> {
             stock: Vec::new(),
             spell: None,
             claws: species.claws(),
+            pace: None,
         };
         let entity = beast::spawn(self.commands, self.materials, species, male, at, yaw);
         let health = Health::full(species.health());
         self.commands.entity(entity).insert((Life, Name::new(name), npc, health));
+        entity
+    }
+
+    /// Something from behind a portal, with a skin of its own and whatever
+    /// grows out of its head and its back.
+    pub fn strange(
+        &mut self,
+        breed: &Breed,
+        skin: &Handle<StandardMaterial>,
+        parts: &[Option<Handle<Mesh>>; 2],
+        glow: &Handle<StandardMaterial>,
+        at: Vec3,
+        group: u32,
+    ) -> Entity {
+        let yaw = self.story.rng.range(0.0, TAU);
+        let npc = Npc {
+            name: breed.name.clone(),
+            role: Role::Strange,
+            side: Side::Strange,
+            mind: Mind::Roam,
+            home: at,
+            roam: 5.0,
+            foe: None,
+            group,
+            calm: false,
+            brave: true,
+            opinion: 0,
+            quest: None,
+            life: String::new(),
+            talked: false,
+            goal: None,
+            wait: self.story.rng.range(0.0, 5.0),
+            cooldown: 0.0,
+            patience: 0.0,
+            stock: Vec::new(),
+            spell: breed.spell,
+            claws: Some(breed.claws),
+            pace: Some(breed.pace),
+        };
+        let entity = match &breed.build {
+            Build::Beast(species) => {
+                beast::spawn(self.commands, self.materials, *species, true, at, yaw)
+            }
+            Build::Person(look) => people::spawn(
+                self.commands,
+                self.meshes,
+                self.binds,
+                self.materials,
+                look,
+                at,
+                yaw,
+                breed.held,
+            ),
+        };
+        let health = Health::full(breed.health);
+        self.commands.entity(entity).insert((Life, Name::new(breed.name.clone()), npc, health));
+        let (scale, skin, glow, parts) = (breed.scale, skin.clone(), glow.clone(), parts.clone());
+        self.commands.queue(move |world: &mut World| {
+            let mut being = world.entity_mut(entity);
+            let mut body = being.get_mut::<Character>().unwrap();
+            body.size = Size { half: body.size.half * scale, radius: body.size.radius * scale };
+            let half = body.size.half;
+            // Everything about them grows along, even what they collide with.
+            let mut place = being.get_mut::<Transform>().unwrap();
+            place.scale = Vec3::splat(scale);
+            place.translation = at + Vec3::Y * (half + 0.03);
+            let (figure, joints) = if let Some(rig) = being.get::<Rig>() {
+                (rig.body, [rig.joint(body::bone::HEAD), rig.joint(body::bone::CHEST)])
+            } else {
+                let frame = being.get::<beast::Frame>().unwrap();
+                let (figure, head) = frame.parts(beast::bone::HEAD);
+                (figure, [head, frame.parts(beast::bone::SPINE).1])
+            };
+            world.entity_mut(figure).insert(MeshMaterial3d(skin));
+            for (joint, part) in joints.into_iter().zip(parts) {
+                if let Some(part) = part {
+                    let look = (Mesh3d(part), MeshMaterial3d(glow.clone()), NotShadowCaster);
+                    world.spawn((look, Transform::default(), ChildOf(joint)));
+                }
+            }
+        });
         entity
     }
 
@@ -613,6 +706,7 @@ impl Spawner<'_, '_, '_> {
             brave: bandit || held.is_some() || spell.is_some() || role.undead(),
             spell,
             claws: None,
+            pace: None,
             opinion: story.rng.index(21) as i32 - 10,
             quest,
             talked: false,
@@ -727,7 +821,7 @@ pub fn populate(
 }
 
 /// Gives someone a place to stand, looking towards a point.
-fn post(commands: &mut Commands, who: Entity, towards: Vec3) {
+pub fn post(commands: &mut Commands, who: Entity, towards: Vec3) {
     commands.entity(who).queue(move |mut entity: EntityWorldMut| {
         let at = entity.get::<Transform>().unwrap().translation;
         entity.get_mut::<Character>().unwrap().face(towards - at);
@@ -856,6 +950,7 @@ fn think(
                 Side::Pirate => {
                     nearest(16.0, &|s| !matches!(s.side, Side::Pirate | Side::Beast | Side::Game))
                 }
+                Side::Strange if !npc.calm => nearest(17.0, &|s| s.side != Side::Strange),
                 // Bones aren't worth the trouble.
                 Side::Beast => nearest(16.0, &|s| !matches!(s.side, Side::Beast | Side::Undead)),
                 Side::Friend => nearest(12.0, &|s| s.hostile),
@@ -954,7 +1049,7 @@ fn think(
                     Role::Zombie => 2.7,
                     Role::Skeleton => 3.7,
                     Role::Beast(species) => species.speed(),
-                    _ => 4.9,
+                    _ => npc.pace.unwrap_or(4.9),
                 };
                 go = Some((d, speed));
             } else if npc.cooldown <= 0.0 {
@@ -1209,6 +1304,15 @@ fn react(
             continue;
         }
         let mut things: Vec<(Item, u32)> = held.0.into_iter().map(|item| (item, 1)).collect();
+        if npc.role == Role::Strange {
+            // They have no pockets, but some have swallowed things.
+            let rng = &mut story.rng;
+            things.extend((rng.unit() < 0.5).then(|| (Item::Coin, 4 + rng.index(20) as u32)));
+            let brew = Item::Potion(Brew::ALL[rng.index(Brew::ALL.len())]);
+            things.extend((rng.unit() < 0.3).then_some((brew, 1)));
+            commands.entity(target).insert(Loot(things));
+            continue;
+        }
         things.extend(wardrobe.iter().flat_map(|w| &w.items).map(|&item| (item, 1)));
         let rng = &mut story.rng;
         things.push((Item::Coin, 2 + rng.index(14) as u32));
@@ -1362,6 +1466,7 @@ pub fn test_npc(role: Role, side: Side) -> Npc {
         stock: stock(role, 0, &mut terrain::Rng::new(1)),
         spell: None,
         claws: None,
+        pace: None,
     }
 }
 

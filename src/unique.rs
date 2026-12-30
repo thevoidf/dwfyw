@@ -10,10 +10,13 @@ pub enum Grade {
     Fine,
     Rare,
     Fabled,
+    /// Only from the worlds behind portals. Nobody rolls this.
+    Otherworldly,
 }
 
 impl Grade {
-    pub const ALL: [Self; 4] = [Self::Worn, Self::Fine, Self::Rare, Self::Fabled];
+    pub const ALL: [Self; 5] =
+        [Self::Worn, Self::Fine, Self::Rare, Self::Fabled, Self::Otherworldly];
 
     /// `luck` goes from 0, for a robber's pockets, to 1, for a king's grave.
     pub fn roll(rng: &mut Rng, luck: f32) -> Self {
@@ -32,6 +35,7 @@ impl Grade {
             Self::Fine => rng.range(1.08, 1.25),
             Self::Rare => rng.range(1.28, 1.50),
             Self::Fabled => rng.range(1.55, 1.90),
+            Self::Otherworldly => rng.range(1.95, 2.30),
         }
     }
 }
@@ -49,6 +53,12 @@ pub enum Power {
     Vigour,
     Focus,
     Thorns,
+    // Not of this world
+    Freezing,
+    Storming,
+    Unmaking,
+    Fading,
+    Striding,
 }
 
 impl Power {
@@ -61,6 +71,8 @@ impl Power {
         Self::Staggering,
     ];
     const ARMOR: [Self; 3] = [Self::Vigour, Self::Focus, Self::Thorns];
+    const STRANGE_ARMS: [Self; 3] = [Self::Freezing, Self::Storming, Self::Unmaking];
+    const STRANGE_ARMOR: [Self; 2] = [Self::Fading, Self::Striding];
 
     pub fn describe(self) -> &'static str {
         match self {
@@ -73,6 +85,11 @@ impl Power {
             Self::Vigour => "wounds close by themselves",
             Self::Focus => "strength for magic returns faster",
             Self::Thorns => "hurts whoever strikes you",
+            Self::Freezing => "freezes people to a crawl",
+            Self::Storming => "lightning leaps to the next enemy",
+            Self::Unmaking => "takes a part of whatever life is left",
+            Self::Fading => "every fourth blow goes right through you",
+            Self::Striding => "you run like the wind",
         }
     }
 }
@@ -102,6 +119,9 @@ pub struct Unique {
     seed: u32,
 }
 
+/// How many looks each otherworldly thing comes in.
+pub const TINGES: u32 = 4;
+
 pub struct Traits {
     pub strength: f32,
     /// Seconds for a blow, and weight, as a share of the ordinary.
@@ -113,12 +133,23 @@ pub struct Traits {
 impl Unique {
     /// One for each look there is.
     pub fn looks() -> impl Iterator<Item = Self> {
-        (0..GEAR.len() as u8).flat_map(|base| Grade::ALL.map(|grade| Self { base, grade, seed: 0 }))
+        (0..GEAR.len() as u8).flat_map(|base| {
+            Grade::ALL.into_iter().flat_map(move |grade| {
+                let many = if grade == Grade::Otherworldly { TINGES } else { 1 };
+                (0..many).map(move |seed| Self { base, grade, seed })
+            })
+        })
     }
 
     /// The one that looks the same.
     pub fn look(self) -> Self {
-        Self { seed: 0, ..self }
+        let seed = if self.grade == Grade::Otherworldly { self.seed % TINGES } else { 0 };
+        Self { seed, ..self }
+    }
+
+    /// Which light an otherworldly thing gives off.
+    pub fn tinge(self) -> Option<usize> {
+        (self.grade == Grade::Otherworldly).then_some((self.seed % TINGES) as usize)
     }
 
     pub fn plain(self) -> Item {
@@ -132,9 +163,14 @@ impl Unique {
     pub fn traits(self) -> Traits {
         let mut rng = self.rng();
         let strength = self.grade.strength(&mut rng);
-        let odds = [0.0, 0.35, 1.0, 1.0][self.grade as usize];
+        let odds = [0.0, 0.35, 1.0, 1.0, 1.0][self.grade as usize];
         let powers: &[Power] =
-            if self.plain().armor().is_some() { &Power::ARMOR } else { &Power::ARMS };
+            match (self.plain().armor().is_some(), self.grade == Grade::Otherworldly) {
+                (false, false) => &Power::ARMS,
+                (true, false) => &Power::ARMOR,
+                (false, true) => &Power::STRANGE_ARMS,
+                (true, true) => &Power::STRANGE_ARMOR,
+            };
         let power = (rng.unit() < odds).then(|| powers[rng.index(powers.len())]);
         Traits { strength, slowness: rng.range(0.86, 1.08), heft: rng.range(0.75, 1.2), power }
     }
@@ -149,6 +185,11 @@ impl Unique {
             Grade::Worn => format!("{} {kind}", pick(&FLAWS)),
             Grade::Fine if owner.len() % 2 == 0 => format!("{owner}'s {kind}"),
             Grade::Fine => format!("{} {kind}", pick(&PRAISE)),
+            Grade::Otherworldly => {
+                let how = pick(&BEYOND);
+                let word = crate::realm::word(&mut rng);
+                format!("{word}, {how} {kind}")
+            }
             _ => {
                 let first = match power {
                     Some(Power::Burning) => pick(&["Ember", "Cinder", "Hearth", "Pyre"]),
@@ -216,6 +257,8 @@ const OWNERS: [&str; 16] = [
     "Thibault",
     "One-Eyed Ralph",
 ];
+const BEYOND: [&str; 8] =
+    ["Unborn", "Starless", "Sleepless", "Inverted", "Nameless", "Humming", "Impossible", "Final"];
 const DEEDS: [&str; 14] = [
     "Tooth", "Biter", "Tongue", "Kiss", "Widow", "Song", "Splitter", "Bane", "Whisper", "Debt",
     "Claw", "Answer", "Verdict", "Drinker",

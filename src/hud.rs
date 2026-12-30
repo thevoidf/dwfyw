@@ -15,10 +15,14 @@ use crate::{
     },
     items::{Inventory, Item, ItemModels, RECIPES, Recipe, Station},
     magic::{Magic, Spell},
-    menu::{Choice, Creation, FRONT, KEYS, PAUSED, Page, SETTINGS},
+    map::Chart,
+    menu::{Choice, Creation, FRONT, KEYS, PAUSED, Page, SETTINGS, SOUND},
+    mount::Mount,
     npc::{Mind, Npc, Wardrobe},
     people::{Character, HEIGHT, Held},
     player::{Controls, Notices, Pain, Panel, Player},
+    portal::{Passage, Portal},
+    sound::{LOUDEST, Loudness},
     story::{Fate, Stage, Story, Task},
     terrain,
     textures::Materials,
@@ -37,6 +41,8 @@ const BETTER_CHOSEN: Color = Color::srgb(0.62, 1.0, 0.30);
 const DARK: Color = Color::srgba(0.025, 0.022, 0.018, 0.86);
 const BLOOD: Color = Color::srgb(0.55, 0.09, 0.06);
 const NOTICE_SECONDS: f32 = 5.0;
+/// How wide the large panel is. Only the map can make it wider.
+const BOARD: f32 = 716.0;
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Cursor>().add_systems(Startup, spawn_hud).add_systems(
@@ -85,7 +91,7 @@ struct PowerFill;
 struct PainTint;
 #[derive(Component)]
 struct AmmoText;
-/// Black, while the player sleeps.
+/// Black, while the player sleeps or steps through a portal.
 #[derive(Component)]
 struct Eyelids;
 #[derive(Component)]
@@ -116,10 +122,20 @@ struct Line {
     choice: Option<usize>,
     /// Shows all tabs instead, with this one open.
     tab: Option<Panel>,
+    /// Shows the map instead.
+    map: bool,
 }
 
 fn line(text: impl Into<String>, size: f32, color: Color) -> Line {
-    Line { text: text.into(), right: String::new(), size, color, choice: None, tab: None }
+    Line {
+        text: text.into(),
+        right: String::new(),
+        size,
+        color,
+        choice: None,
+        tab: None,
+        map: false,
+    }
 }
 
 fn text(content: &str, size: f32, color: Color) -> impl Bundle {
@@ -278,7 +294,7 @@ fn spawn_hud(mut commands: Commands) {
         panel(Node {
             left: percent(5),
             top: percent(7),
-            width: px(690),
+            width: px(BOARD),
             max_height: percent(86),
             overflow: Overflow::clip(),
             ..absolute()
@@ -290,7 +306,7 @@ fn spawn_hud(mut commands: Commands) {
     ));
 }
 
-const TABS: [(Panel, &str); 8] = [
+const TABS: [(Panel, &str); 9] = [
     (Panel::All, "ALL"),
     (Panel::Weapons, "WEAPONS"),
     (Panel::Wears, "WEARS"),
@@ -299,6 +315,7 @@ const TABS: [(Panel, &str); 8] = [
     (Panel::Items, "ITEMS"),
     (Panel::Magic, "MAGIC"),
     (Panel::Journal, "JOURNAL"),
+    (Panel::Map, "MAP"),
 ];
 
 /// What the bag holds that is shown on a tab.
@@ -337,6 +354,10 @@ fn fill_panel(commands: &mut Commands, panel: Entity, old: &mut Vec<Line>, lines
                         ));
                     }
                 });
+                continue;
+            }
+            if l.map {
+                rows.spawn(Chart);
                 continue;
             }
             let mut row = rows.spawn((
@@ -474,7 +495,7 @@ fn use_panels(
     let things = on_tab(&bag, controls.panel);
     let rows = match controls.panel {
         Panel::Craft => RECIPES.len(),
-        Panel::None | Panel::Journal => 0,
+        Panel::None | Panel::Journal | Panel::Map => 0,
         _ => spells + things.len(),
     };
     let sideways = keys.any_just_pressed([KeyCode::ArrowRight, KeyCode::KeyD]) as i32
@@ -533,7 +554,7 @@ fn use_panels(
             // The words leave the page for good.
             bag.take(item, 1);
             cursor.0 = magic.known.len() - 1;
-            notices.push(format!("You learn {}. Right click casts it", spell.name()));
+            notices.push(format!("You learn {}. Q casts it", spell.name()));
             story.note(format!("I read of the {}, and it read me.", spell.name()));
         } else {
             notices.push("You know every word of it");
@@ -633,7 +654,7 @@ fn make(
 #[allow(clippy::too_many_arguments)]
 fn show_board(
     mut commands: Commands,
-    board: Single<Entity, With<Board>>,
+    board: Single<(Entity, &mut Node), With<Board>>,
     screen: Res<State<Screen>>,
     controls: Res<Controls>,
     cursor: Res<Cursor>,
@@ -646,7 +667,7 @@ fn show_board(
     looting: Res<Looting>,
     loot: Query<(&Loot, &Name, Option<&Owned>, Option<&Wardrobe>, Option<&Held>)>,
     magic: Res<Magic>,
-    graphics: Res<Graphics>,
+    (graphics, loud): (Res<Graphics>, Res<Loudness>),
     mut old: Local<Vec<Line>>,
 ) {
     let mut lines = Vec::new();
@@ -686,6 +707,28 @@ fn show_board(
             let rows = clickable(list(rows.into(), creation.setting, SETTINGS.len()));
             lines.extend(rows.map(|row| Line { size: 27.0, ..row }));
             let about = if creation.setting == 1 { graphics.about() } else { " " };
+            lines.push(line(about, 15.0, PALE));
+            lines.push(line("Up/Down choose   Left/Right change   Esc back", 14.0, FADED));
+        }
+        (Screen::Menu | Screen::Playing, _)
+            if creation.page == Page::Sound && (paused || *screen.get() == Screen::Menu) =>
+        {
+            lines.push(line("SOUND", 40.0, BRIGHT));
+            let level = |level: i32| {
+                let bar = "|".repeat(level as usize) + &".".repeat((LOUDEST - level) as usize);
+                format!("<  {bar} {:>4}  >", format!("{}%", level * 100 / LOUDEST))
+            };
+            let values = [level(loud.fx), level(loud.ambience), String::new()];
+            let rows = SOUND.into_iter().zip(values);
+            let rows = rows.map(|(name, value)| (name.to_string(), value, true)).collect();
+            let rows = clickable(list(rows, creation.sound, SOUND.len()));
+            lines.extend(rows.map(|row| Line { size: 27.0, ..row }));
+            let about = match creation.sound {
+                _ if loud.muted => "Sound is off. Changing a level turns it on again.",
+                0 => "Footsteps, voices, animals and blows.",
+                1 => "Wind, leaves, birds and the sea.",
+                _ => " ",
+            };
             lines.push(line(about, 15.0, PALE));
             lines.push(line("Up/Down choose   Left/Right change   Esc back", 14.0, FADED));
         }
@@ -851,9 +894,24 @@ fn show_board(
             let skip = story.journal.len().saturating_sub(9);
             lines.extend(story.journal[skip..].iter().map(|entry| line(entry, 15.0, FADED)));
         }
+        (Screen::Playing, Panel::Map) => {
+            lines.push(tabs);
+            lines.push(Line { map: true, ..line("", 0.0, PALE) });
+            let help = Line {
+                right: "[A] [D] Other tabs".into(),
+                ..line("You are at the red arrow", 15.0, FADED)
+            };
+            lines.push(help);
+        }
         _ => {}
     }
-    fill_panel(&mut commands, *board, &mut old, lines);
+    let (board, mut node) = board.into_inner();
+    let map = lines.iter().any(|l| l.map);
+    let (width, min_width) = if map { (auto(), px(BOARD)) } else { (px(BOARD), auto()) };
+    if node.width != width {
+        (node.width, node.min_width) = (width, min_width);
+    }
+    fill_panel(&mut commands, board, &mut old, lines);
 }
 
 const fn rows_len() -> usize {
@@ -897,7 +955,12 @@ fn show_prompt(
     npcs: Query<(&Npc, &Character)>,
     loot: Query<(&Loot, &Name)>,
     furniture: Query<(Option<&Use>, Option<&Fireplace>, Option<&Plot>)>,
-    (boats, voyage): (Query<(), With<Boat>>, Res<Voyage>),
+    (boats, voyage, mounts, portals): (
+        Query<(), With<Boat>>,
+        Res<Voyage>,
+        Query<&Mount>,
+        Query<&Portal>,
+    ),
     bag: Res<Inventory>,
     owned: Query<&Owned>,
     story: Res<Story>,
@@ -954,6 +1017,11 @@ fn show_prompt(
             message = format!("{}{how}", npc.name);
         } else if boats.contains(entity) {
             message = "Boat\n[E] Set sail".into();
+        } else if let Ok(portal) = portals.get(entity) {
+            let what = if portal.seed.is_some() { "Portal" } else { "The Way Back" };
+            message = format!("{what}\n[E] Step through");
+        } else if let Ok(mount) = mounts.get(entity) {
+            message = format!("{}\n[E] Ride", mount.species.name(true));
         } else if let Ok((kind, fire, plot)) = furniture.get(entity) {
             message = match (kind, fire, plot) {
                 (Some(Use::Seat), ..) => "[E] Sit".into(),
@@ -1094,13 +1162,19 @@ fn show_ammo(
     }
 }
 
-fn close_eyes(sleep: Res<Sleep>, mut lids: Single<&mut BackgroundColor, With<Eyelids>>) {
-    lids.set_if_neq(BackgroundColor(Color::BLACK.with_alpha(sleep.dark())));
+fn close_eyes(
+    sleep: Res<Sleep>,
+    passage: Res<Passage>,
+    mut lids: Single<&mut BackgroundColor, With<Eyelids>>,
+) {
+    let dark = sleep.dark().max(passage.dark());
+    lids.set_if_neq(BackgroundColor(Color::BLACK.with_alpha(dark)));
 }
 
 #[allow(clippy::type_complexity)]
 fn show_marker(
     story: Res<Story>,
+    passage: Res<Passage>,
     bag: Res<Inventory>,
     controls: Res<Controls>,
     camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
@@ -1124,6 +1198,11 @@ fn show_marker(
         if story.ending.is_some() || story.fate == Fate::Joined {
             place = place.or(next);
         }
+    }
+    // None of it matters in another world.
+    if let Some(visit) = &passage.inside {
+        goals = vec![format!("Find the way out of {}", visit.name)];
+        place = None;
     }
     let goals = goals.join("\n");
     if objective.0 != goals {

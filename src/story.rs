@@ -5,7 +5,7 @@ use crate::{
     craft::Trade,
     items::{Crop, Inventory, Item, KEEPSAKES, RELICS},
     magic::{School, Spell},
-    terrain::{self, CAMP, CITY, RUIN, Rng, VILLAGE},
+    terrain::{self, CAMP, CITY, RUIN, Rng, Season, VILLAGE},
     unique::Grade,
     world::Owned,
 };
@@ -544,7 +544,7 @@ impl Story {
             }
             _ => {
                 let item = Item::Keepsake(lost as u8);
-                let place = self.wild_spot(16.0);
+                let place = self.wild_spot(giver_at);
                 let near = describe_place(place);
                 let plea = format!(
                     "I lost my {} {near}. I can't go back there. Don't ask me why.",
@@ -570,11 +570,22 @@ impl Story {
         number
     }
 
-    /// Somewhere out in the woods, away from every building.
-    pub fn wild_spot(&mut self, from_start: f32) -> Vec3 {
+    /// Somewhere out in the woods, away from every building, in the land where
+    /// somebody lives.
+    pub fn wild_spot(&mut self, home: Vec3) -> Vec3 {
+        let season = Season::at(home.xz());
+        let [low, high] =
+            season.map_or([Vec2::new(-145.0, -72.0), Vec2::new(60.0, 72.0)], Season::bounds);
         loop {
-            let (x, z) = (self.rng.range(-145.0, 60.0), self.rng.range(-72.0, 72.0));
-            let far = Vec2::new(x, z).distance(terrain::START) > from_start;
+            let (x, z) = (self.rng.range(low.x, high.x), self.rng.range(low.y, high.y));
+            let far = match season {
+                Some(season) => {
+                    let near = Vec2::new(x, z).distance(home.xz()) < 110.0;
+                    let dry = terrain::height(x, z) > 0.9 && !terrain::on_ice(x, z);
+                    near && dry && season.share(x, z) > 0.6 && terrain::crop(x, z).is_none()
+                }
+                None => Vec2::new(x, z).distance(terrain::START) > 16.0,
+            };
             if far && terrain::built(x, z) == 0.0 && terrain::normal(x, z).y > 0.85 {
                 return terrain::on_ground(x, z);
             }
@@ -647,6 +658,15 @@ pub fn describe_place(p: Vec3) -> String {
         ("the forest inn", terrain::INNS[0].center),
         ("the meadow inn", terrain::INNS[1].center),
         ("the first mill", terrain::MILLS[0].center),
+        ("the orchard village", terrain::ORCHARD.center),
+        ("the abbey", terrain::ABBEY.center),
+        ("the market town", terrain::MARKET.center),
+        ("the harbour", terrain::HARBOUR.center),
+        ("the manor", terrain::MANOR.center),
+        ("the hunters' village", terrain::HUNTERS.center),
+        ("the miners' town", terrain::MINERS.center),
+        ("the silver mine", terrain::MINE.center),
+        ("the hospice", terrain::HOSPICE.center),
     ]
     .into_iter()
     .min_by(|a, b| a.1.distance(p.xz()).total_cmp(&b.1.distance(p.xz())))

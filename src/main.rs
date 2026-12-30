@@ -1,3 +1,4 @@
+mod afar;
 mod beast;
 mod boat;
 mod body;
@@ -11,16 +12,21 @@ mod graphics;
 mod hud;
 mod interact;
 mod items;
+mod lands;
 mod magic;
+mod map;
 mod menu;
 mod meshes;
+mod mount;
 mod npc;
 mod people;
 mod places;
 mod player;
 mod playtest;
+mod portal;
 mod pose;
 mod ranged;
+mod realm;
 mod sound;
 mod story;
 mod terrain;
@@ -101,6 +107,11 @@ fn main() -> AppExit {
             beast::plugin,
             boat::plugin,
             graphics::plugin,
+            afar::plugin,
+            lands::plugin,
+            map::plugin,
+            mount::plugin,
+            portal::plugin,
         ));
 
     if let Some((dir, scenario, show)) = playtest {

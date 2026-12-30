@@ -39,7 +39,7 @@ const SHALLOW: f32 = 0.55;
 /// From the middle to the bow, and to the stern.
 const LENGTH: f32 = 3.0;
 /// Beyond this there is only more sea.
-const SEA: [Vec2; 2] = [Vec2::new(-500.0, -118.0), Vec2::new(-190.0, 118.0)];
+const SEA: [Vec2; 2] = [Vec2::new(-500.0, -372.0), Vec2::new(200.0, 372.0)];
 /// How far somebody jumps to get ashore.
 const LEAP: f32 = 9.0;
 
@@ -274,7 +274,7 @@ fn get_in_or_out(
         body.face(place.rotation * Vec3::Z);
         target.0 = None;
         if !std::mem::replace(&mut voyage.told, true) {
-            notices.push("W and S to sail, A and D to steer. There is an island in the west");
+            notices.push("W and S to sail, A and D to steer. There is an island in the west, and there are harbours far to the north and south");
         }
         let near = npcs.iter().filter(|(_, npc, body, there, _)| {
             npc.side == Side::Friend
@@ -328,6 +328,25 @@ mod tests {
             let p = jetty * Vec3::new(2.5, 0.0, 6.6 + along);
             let depth = -terrain::height(p.x, p.z);
             assert!(depth > DRAUGHT, "only {depth} m of water at {p}");
+        }
+    }
+
+    #[test]
+    fn there_is_a_way_to_the_other_harbours() {
+        let from = world::jetty().translation.xz() - Vec2::X * 12.0;
+        for jetty in crate::lands::jetties() {
+            let to = (jetty * (Vec3::Z * 9.0)).xz();
+            // Out to sea first, and then along the coast.
+            let out = Vec2::new(-262.0, to.y);
+            for [a, b] in
+                [[from, Vec2::new(-262.0, from.y)], [Vec2::new(-262.0, from.y), out], [out, to]]
+            {
+                for i in 0..=a.distance(b) as usize {
+                    let p = a.move_towards(b, i as f32);
+                    assert!(terrain::height(p.x, p.y) < -SHALLOW, "shallow at {p}");
+                    assert_eq!(p, p.clamp(SEA[0], SEA[1]));
+                }
+            }
         }
     }
 

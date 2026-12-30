@@ -6,6 +6,7 @@ use bevy::{
     anti_alias::{fxaa::Fxaa, taa::TemporalAntiAliasing},
     camera::visibility::VisibilityRange,
     core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass},
+    ecs::{entity_disabling::Disabled, query::Allow},
     light::{CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap},
     post_process::bloom::Bloom,
     prelude::*,
@@ -118,7 +119,10 @@ fn picture(
     }
 }
 
-fn foliage(graphics: Res<Graphics>, mut leaves: Query<(&Leaves, &mut VisibilityRange)>) {
+fn foliage(
+    graphics: Res<Graphics>,
+    mut leaves: Query<(&Leaves, &mut VisibilityRange), Allow<Disabled>>,
+) {
     for (&leaves, mut range) in &mut leaves {
         *range = graphics.leaves(leaves);
     }

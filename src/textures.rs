@@ -4,7 +4,7 @@
 
 use crate::{
     magic::School,
-    terrain::{self, COVERS, LAND, Rng, smoothstep},
+    terrain::{self, COVERS, LAND, Rng, YEAR, smoothstep},
 };
 use bevy::{
     asset::RenderAssetUsages,
@@ -39,6 +39,8 @@ pub struct Materials {
     /// Bodies and everything worn on them.
     pub people: Handle<StandardMaterial>,
     pub beasts: Handle<StandardMaterial>,
+    /// Those that people ride.
+    pub mounts: Handle<StandardMaterial>,
     pub metal: Handle<StandardMaterial>,
     pub plain: Handle<StandardMaterial>,
     pub leaves: Handle<StandardMaterial>,
@@ -48,6 +50,20 @@ pub struct Materials {
     /// Poison and holy light, which glow as fire does.
     spells: [Handle<StandardMaterial>; 2],
     pub soil: Handle<StandardMaterial>,
+    /// Thatch and tiles with snow on them.
+    snowed: [Handle<StandardMaterial>; 2],
+    /// On the lake in the land of winter.
+    pub ice: Handle<StandardMaterial>,
+    /// The black water of the bog.
+    pub bog: Handle<StandardMaterial>,
+    /// The ground behind portals, and all that grows there.
+    pub alien: Handle<StandardMaterial>,
+    /// Shines as brightly as its vertices say, by itself. The second one can be
+    /// seen through.
+    pub light: Handle<StandardMaterial>,
+    pub haze: Handle<StandardMaterial>,
+    /// Weapons and armour from there, with light in their cracks.
+    pub strange: [Handle<StandardMaterial>; crate::unique::TINGES as usize],
 }
 
 impl Materials {
@@ -56,6 +72,15 @@ impl Materials {
             School::Fire => &self.fire,
             School::Poison => &self.spells[0],
             School::Holy | School::Heal => &self.spells[1],
+        }
+    }
+
+    /// What a part of a building is made of where it snows, if that differs.
+    pub fn under_snow(&self, name: &str) -> Option<&Handle<StandardMaterial>> {
+        match name {
+            "thatch" => Some(&self.snowed[0]),
+            "tiles" => Some(&self.snowed[1]),
+            _ => None,
         }
     }
 
@@ -94,6 +119,9 @@ pub struct Ground {
     /// Autumn, withered, forest, lush.
     #[texture(105)]
     mood: Handle<Image>,
+    /// Spring, summer, fall, winter.
+    #[texture(106)]
+    year: Handle<Image>,
 }
 
 impl MaterialExtension for Ground {
@@ -382,6 +410,7 @@ pub fn create(
             let c = LAND.covers[i];
             [c[4], c[5], c[6], c[7]]
         })),
+        year: images.add(chart(YEAR, TextureFormat::Rgba8Unorm, |i| LAND.year[i])),
     };
     let depth = images.add(chart(COVERS, TextureFormat::R8Unorm, |i| {
         let x = (i % COVERS[0]) as f32 / 2.0 + terrain::CORNER.x;
@@ -401,14 +430,25 @@ pub fn create(
     let [oak, stone, rubble, ashlar, plaster, thatch, tiles] =
         std::array::from_fn(|_| walls.next().unwrap());
     drop(walls);
+    let snowed = [&thatch, &tiles].map(|roof| {
+        let normal_map_texture = materials.get(roof).and_then(|m| m.normal_map_texture.clone());
+        materials.add(StandardMaterial {
+            // The parts themselves are tinted like straw or clay.
+            base_color: Color::linear_rgb(1.05, 1.35, 1.95),
+            normal_map_texture,
+            perceptual_roughness: 0.75,
+            reflectance: 0.3,
+            ..default()
+        })
+    });
     let bodies = std::thread::scope(|scope| {
-        let jobs = ["people", "beasts"].map(|who| {
+        let jobs = ["people", "beasts", "mounts"].map(|who| {
             ["color", "normal", "rough"]
                 .map(|kind| scope.spawn(move || picture(&format!("{who}_{kind}"))))
         });
         jobs.map(|job| job.map(|job| job.join().unwrap()))
     });
-    let [people, beasts] = bodies.map(|pictures| {
+    let [people, beasts, mounts] = bodies.map(|pictures| {
         let [color, normal, rough] = pictures.map(Some);
         let mut only = |picture: Option<_>, srgb| picture.map(|p| images.add(layered(&[p], srgb)));
         materials.add(StandardMaterial {
@@ -444,6 +484,50 @@ pub fn create(
     metal.cull_mode = None;
     let mut cloth = cloth;
     cloth.cull_mode = None;
+    // Cracks run through it, and snow has blown over it.
+    let mut ice = surface(images, 0.7, |u, v| {
+        let bend = tiling_fbm(u, v, (4, 4), 3, 170) * 0.35;
+        let split = tiling_fbm((u + bend).fract(), (v + bend).fract(), (5, 5), 2, 171);
+        let crack = 1.0 - smoothstep(0.0, 0.022, (split - 0.5).abs());
+        let drift = smoothstep(0.50, 0.72, tiling_fbm(u, v, (3, 3), 4, 172));
+        (0.5 - 0.4 * crack + 0.2 * drift, 0.50 + 0.42 * crack.max(drift * 0.8))
+    });
+    ice.base_color = Color::linear_rgb(0.42, 0.62, 0.74);
+    ice.perceptual_roughness = 0.22;
+    ice.reflectance = 0.5;
+    ice.uv_transform = bevy::math::Affine2::from_scale(Vec2::new(8.0, 5.0));
+    let alien = surface(images, 2.2, |u, v| {
+        // Skin, or stone, with veins under it.
+        let bend = tiling_fbm(u, v, (4, 4), 3, 210) * 0.3;
+        let vein = tiling_fbm((u + bend).fract(), (v + bend).fract(), (6, 6), 2, 211);
+        let vein = 1.0 - smoothstep(0.0, 0.03, (vein - 0.5).abs());
+        let grain = tiling_fbm(u, v, (24, 24), 4, 212);
+        (0.7 * grain + 0.10 * vein, 0.55 + 0.50 * grain + 0.10 * vein)
+    });
+    let alien = StandardMaterial { cull_mode: None, perceptual_roughness: 0.7, ..alien };
+    let cracks = (0..SIZE * SIZE)
+        .map(|i| {
+            let (u, v) = ((i % SIZE) as f32 / SIZE as f32, (i / SIZE) as f32 / SIZE as f32);
+            let bend = tiling_fbm(u, v, (5, 5), 3, 220) * 0.3;
+            let split = tiling_fbm((u + bend).fract(), (v + bend).fract(), (7, 7), 2, 221);
+            let c = 1.0 - smoothstep(0.004, 0.035, (split - 0.5).abs());
+            [c, c, c, 1.0]
+        })
+        .collect();
+    let cracks = images.add(image(cracks, false, false));
+    let strange =
+        [(0.1, 0.9, 1.0), (0.9, 0.2, 1.0), (0.35, 1.0, 0.25), (1.0, 0.45, 0.1)].map(|(r, g, b)| {
+            materials.add(StandardMaterial {
+                emissive: LinearRgba::rgb(r, g, b) * 3.0,
+                emissive_texture: Some(cracks.clone()),
+                metallic: 0.6,
+                perceptual_roughness: 0.35,
+                cull_mode: None,
+                ..default()
+            })
+        });
+    let light = StandardMaterial { unlit: true, cull_mode: None, ..default() };
+    let haze = StandardMaterial { alpha_mode: AlphaMode::Add, ..light.clone() };
     let leaves = foliage(images, false);
     let needles = foliage(images, true);
     let plain = StandardMaterial {
@@ -456,6 +540,7 @@ pub fn create(
     Materials {
         people,
         beasts,
+        mounts,
         ground: grounds.add(GroundMaterial {
             base: StandardMaterial { perceptual_roughness: 0.95, reflectance: 0.2, ..default() },
             extension: ground,
@@ -470,6 +555,10 @@ pub fn create(
             extension: Water { depth },
         }),
         bark: materials.add(bark),
+        alien: materials.add(alien),
+        light: materials.add(light),
+        haze: materials.add(haze),
+        strange,
         oak,
         stone,
         rubble,
@@ -494,6 +583,15 @@ pub fn create(
                 emissive: LinearRgba::rgb(r, g, b),
                 ..default()
             })
+        }),
+        snowed,
+        ice: materials.add(ice),
+        bog: materials.add(StandardMaterial {
+            base_color: Color::linear_rgba(0.012, 0.014, 0.008, 0.93),
+            perceptual_roughness: 0.09,
+            reflectance: 0.4,
+            alpha_mode: AlphaMode::Blend,
+            ..default()
         }),
         soil: materials.add(StandardMaterial {
             perceptual_roughness: 1.0,

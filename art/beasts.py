@@ -109,6 +109,15 @@ DEER = Beast(
     dict(trunk=.20, neck=.12, head=.09, tail=.05, leg=.048),
 )
 
+BEAR = Beast(
+    [(0, .92, .52), (0, .98, .15), (0, .96, -.22), (0, 1.0, -.52), (0, 1.08, -.80), (0, 1.00, -.88), (0, .975, -1.13)],
+    [(0, .94, .82), (0, .87, .89), (0, .79, .91)],
+    [(.19, .80, -.42), (.205, .50, -.35), (.195, .22, -.40), (.195, .05, -.44)],
+    [(.17, .82, .56), (.205, .50, .42), (.185, .24, .62), (.185, .05, .56)],
+    [(-.68, 1.02, .10, .14), (-.54, .97, .235, .29), (-.28, .93, .285, .345), (0, .90, .295, .325), (.28, .91, .280, .310), (.52, .925, .255, .285), (.74, .92, .170, .200), (.86, .92, .05, .07)],
+    dict(trunk=.28, neck=.21, head=.15, tail=.06, leg=.10),
+)
+
 
 def legs(b, q, fore, hind, paw):
     """Radii at the shoulder, elbow, wrist and ankle, and the size of a paw."""
@@ -235,6 +244,34 @@ def mane_at(p):
     return carve(m, egg(p, h + (0, .010, -.175), (.112, .125, .150)), 0.03)
 
 
+def bear(p):
+    b, q = BEAR, mirrored(p)
+    n, h, nose = (np.array(b.back[i]) for i in (3, 4, 6))
+    d = b.body(p)
+    d = melt(d, legs(b, q, (.140, .112, .084, .076), (.160, .118, .078, .076), (.092, .052, .120)), 0.06)
+    # The hump over the shoulders, and a neck that is hardly thinner.
+    d = melt(d, egg(p, (0, 1.16, -.30), (.20, .19, .27)), 0.10)
+    d = melt(d, rope(p, [n + (0, -.05, .08), (n + h) / 2 + (0, .01, 0), h + (0, 0, .03)], (.255, .205, .145), 0.04), 0.09)
+    d = melt(d, egg(q, h + (0, .035, -.045), (.128, .118, .140)), 0.04)
+    d = melt(d, rope(q, [h + (0, -.015, -.13), nose + (0, .020, .040)], (.074, .046), 0.01), 0.045)
+    d = melt(d, egg(q, h + (.070, -.020, -.055), (.062, .066, .080)), 0.04)
+    d = melt(d, rope(q, [h + (0, -.070, -.09), nose + (0, -.040, .055)], (.055, .028), 0.01), 0.014)
+    d = melt(d, egg(q, nose + (0, .024, -.004), (.027, .020, .018)), 0.006)
+    eye = h + np.array((.056, .040, -.158))
+    d = carve(d, egg(q, eye + (.006, 0, -.012), (.014, .010, .016)), 0.012)
+    d = np.minimum(d, egg(q, eye, (.0115,) * 3))
+    d = melt(d, carve(egg(q, h + (.105, .135, .000), (.046, .050, .026), turned(0, -.3, 0)), egg(q, h + (.107, .134, -.026), (.029, .032, .022)), 0.006), 0.014)
+    t = [np.array(x) for x in b.tail]
+    d = melt(d, rope(p, [t[0] - (0, 0, .06), t[1], t[2]], (.060, .048, .022), 0.02), 0.05)
+    # Claws, which never go in.
+    for foot in (b.fore[3], b.hind[3]):
+        for i in range(4):
+            x = foot[0] + (i - 1.5) * .046
+            d = melt(d, rod(q, (x, .036, foot[2] - .165), (x, .010, foot[2] - .215), .010, .003), 0.004)
+    calm = step(0.03, 0.24, np.linalg.norm(p - (nose + h) / 2, axis=-1)) * step(0.05, 0.30, p[..., 1])
+    return both(d - fur(p, 0.040, 0.0085, 370) * (0.25 + 0.75 * calm), -p[..., 1], 0.003)
+
+
 def deer(p):
     b, q = DEER, mirrored(p)
     n, h, nose = (np.array(b.back[i]) for i in (3, 4, 6))
@@ -326,6 +363,33 @@ def wolf_color(p):
     return eyes(c, p, h + (.040, .032, -.112), .0098, (.50, .30, .06), 0.36)
 
 
+def black_wolf_color(p):
+    """Like coal, with a little grey in the face and yellow eyes."""
+    b, y = WOLF, p[..., 1]
+    black, ash = vec(.020, .019, .021), vec(.085, .080, .078)
+    c = np.broadcast_to(black, p.shape) * (0.9 + 0.5 * step(.6, .95, y + 0.05 * rough(p, .07, 3, 404)))[..., None]
+    h = np.array(b.back[4])
+    c = mix(c, np.broadcast_to(ash, p.shape), 0.55 * np.maximum(near(mirrored(p), h + (.055, -.055, -.07), .050), near(p, (0, .915, -.76), (.04, .030, .10))))
+    c = mix(c, np.broadcast_to(ash, p.shape), 0.35 * step(.62, .52, y) * step(.42, .52, y))
+    c = c * pelt(p, 1.0, 415)
+    c = mix(c, np.broadcast_to(vec(.010, .010, .010), p.shape), step(.026, .016, np.linalg.norm(p - vec(0, .953, -.864), axis=-1)))
+    return eyes(c, p, h + (.040, .032, -.112), .0098, (.75, .50, .06), 0.30)
+
+
+def bear_color(p):
+    b, y, z = BEAR, p[..., 1], p[..., 2]
+    brown, dark, tan = vec(.120, .066, .034), vec(.040, .024, .016), vec(.250, .165, .095)
+    c = np.broadcast_to(brown, p.shape) * (0.75 + 0.45 * step(.65, 1.15, y))[..., None]
+    c = mix(c, np.broadcast_to(dark, p.shape), 0.75 * step(.55, .28, y))
+    h, nose = np.array(b.back[4]), np.array(b.back[6])
+    c = mix(c, np.broadcast_to(tan, p.shape), 0.45 * near(p, (0, 1.24, -.28), (.24, .14, .26)))
+    c = mix(c, np.broadcast_to(tan, p.shape), 0.85 * near(p, nose + (0, .000, .085), (.075, .065, .11)))
+    c = c * pelt(p, 1.3, 455)
+    c = mix(c, np.broadcast_to(vec(.016, .014, .014), p.shape), step(.034, .022, np.linalg.norm((p - vec(*(nose + (0, .024, -.012)))) / vec(1.1, .85, 1), axis=-1)))
+    c = mix(c, np.broadcast_to(vec(.055, .048, .040), p.shape), step(.05, .035, y) * step(-.13, -.17, np.minimum(np.abs(z - b.fore[3][2]) * -1, 0)))
+    return eyes(c, p, h + (.056, .040, -.158), .0115, (.085, .040, .015), 0.55)
+
+
 def fox_color(p):
     b, y, z = FOX, p[..., 1], p[..., 2]
     red, black, white = vec(.33, .105, .026), vec(.022, .018, .017), vec(.58, .53, .46)
@@ -393,10 +457,12 @@ PARTS = {
     "fox": (fox, hairs(.6, 510), fox_color, 0.86, 0, 0, ((-.13, -.01, -.49), (.13, .62, .72)), 0.0028, 4200, 1.5),
     "lion": (lion, hairs(1.2, 520), lion_color, 0.88, 0, 0, ((-.32, -.02, -1.12), (.32, 1.50, 1.22)), 0.0095, 6200, 0.85),
     "deer": (deer, hairs(.8, 530), deer_color, 0.88, 0, 0, ((-.27, -.02, -1.10), (.27, 1.86, .86)), 0.0060, 5600, 0.85),
+    "blackwolf": (wolf, hairs(1, 550), black_wolf_color, 0.86, 0, 0, ((-.24, -.02, -.92), (.24, 1.22, .84)), 0.0048, 5600, 1.0),
+    "bear": (bear, hairs(1.4, 560), bear_color, 0.90, 0, 0, ((-.44, -.02, -1.22), (.44, 1.50, 1.02)), 0.0095, 6200, 0.85),
     "antlers": (antlers, lambda p: 0.0008 * rough(p, (.006, .04, .006), 2, 540), antler_color, 0.60, 0, 0, ((-.40, 1.68, -.98), (.40, 2.46, -.52)), 0.0050, 1300, 0.7),
 }
-WHOSE = {"wolf": ("wolf",), "fox": ("fox",), "lion": ("lion",), "deer": ("deer", "antlers")}
-BEASTS = {"wolf": WOLF, "fox": FOX, "lion": LION, "deer": DEER}
+WHOSE = {"wolf": ("wolf",), "fox": ("fox",), "lion": ("lion",), "deer": ("deer", "antlers"), "blackwolf": ("blackwolf",), "bear": ("bear",)}
+BEASTS = {"wolf": WOLF, "fox": FOX, "lion": LION, "deer": DEER, "blackwolf": WOLF, "bear": BEAR}
 
 
 def weights_of(name):
@@ -409,8 +475,8 @@ def weights_of(name):
     return BEASTS[name].weights
 
 
-def export(made):
-    """Writes assets/beasts.bin, which `src/beast.rs` reads. Little endian."""
+def export(made, file="beasts"):
+    """Writes assets/beasts.bin or mounts.bin, which `src/beast.rs` reads. Little endian."""
     out = bytearray(b"BST1") + struct.pack("<II", len(BONES), len(BEASTS))
     for name, beast in BEASTS.items():
         out += struct.pack("<16sI", name.encode(), len(WHOSE[name]))
@@ -419,13 +485,13 @@ def export(made):
         for part in WHOSE[name]:
             kit.weights = weights_of(part)
             out += kit.packed(part, made[part])
-    path = os.path.join(kit.ROOT, "assets/beasts.bin")
+    path = os.path.join(kit.ROOT, f"assets/{file}.bin")
     with open(path, "wb") as f:
         f.write(out)
-    print(f"MADE beasts.bin: {len(out) // 1024} KB")
+    print(f"MADE {file}.bin: {len(out) // 1024} KB")
 
 
-def preview(made, folder):
+def preview(made, folder, file="beasts"):
     for name, body in made.items():
         mat = bpy.data.materials.new(name)
         mat.use_nodes = True
@@ -434,7 +500,7 @@ def preview(made, folder):
         skin.inputs["Roughness"].default_value = PARTS[name][3]
         for kind in ("color", "normal"):
             tex = nodes.new("ShaderNodeTexImage")
-            tex.image = bpy.data.images.load(os.path.join(kit.ROOT, f"assets/textures/beasts_{kind}.png"), check_existing=True)
+            tex.image = bpy.data.images.load(os.path.join(kit.ROOT, f"assets/textures/{file}_{kind}.png"), check_existing=True)
             tex.image.colorspace_settings.name = "sRGB" if kind == "color" else "Non-Color"
             if kind == "color":
                 links.new(tex.outputs[0], skin.inputs["Base Color"])
@@ -445,8 +511,9 @@ def preview(made, folder):
         body.data.materials.append(mat)
     for name, beast in BEASTS.items():
         shown = [made[part] for part in WHOSE[name]]
-        tall = beast.back[4][1]
-        middle, head = vec(0, tall * 0.62, -0.02), vec(*beast.back[4])
+        # What is long needs more room.
+        tall = max(beast.back[4][1], (beast.tail[2][2] - beast.back[6][2]) * 0.55)
+        middle, head = vec(0, beast.back[4][1] * 0.62, -0.02), vec(*beast.back[4])
         picture(f"{folder}/{name}.png", shown, middle, middle + vec(1.9, 0.35, -1.5) * tall * 1.9, 50, (800, 640))
         picture(f"{folder}/{name}-face.png", shown, head - vec(0, 0, tall * 0.12), head + vec(0.55, 0.12, -1.05) * tall * 0.75, 50, (640, 640))
 

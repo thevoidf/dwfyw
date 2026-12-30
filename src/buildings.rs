@@ -5,7 +5,9 @@
 //! what people bump into, and `spot_` markers are places with a use, such as
 //! where a fire burns.
 
-use crate::{Layer, Screen, comfort::Use, items::Station, textures::Materials, world::Workplace};
+use crate::{
+    Layer, Screen, comfort::Use, items::Station, terrain, textures::Materials, world::Workplace,
+};
 use avian3d::{math::*, prelude::*};
 use bevy::{
     camera::visibility::VisibilityRange,
@@ -14,7 +16,11 @@ use bevy::{
 };
 use std::collections::HashMap;
 
-const NAMES: [&str; 37] = [
+const NAMES: [&str; 41] = [
+    "barrow",
+    "bridge",
+    "mine",
+    "waterwheel",
     "abandoned",
     "barrel",
     "boat",
@@ -168,10 +174,12 @@ impl Buildings {
             }
             _ => None,
         };
+        let snowy = terrain::snowy(at.translation.x, at.translation.z) > 0.5;
         for (mesh, material) in &model.parts {
+            let roof = materials.under_snow(material).filter(|_| snowy);
             let mut part = commands.spawn((
                 Mesh3d(mesh.clone()),
-                MeshMaterial3d(materials.named(material).clone()),
+                MeshMaterial3d(roof.unwrap_or(materials.named(material)).clone()),
                 ChildOf(root),
             ));
             if let Some(far) = far {

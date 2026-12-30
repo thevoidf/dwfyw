@@ -5,6 +5,7 @@ use crate::{
     graphics::Graphics,
     people::{self, CLOTHS, HAIR_COLORS, Hair, Look, Outfit, SKINS},
     player::{Controls, Identity, Panel, set_cursor},
+    sound::{LOUDEST, Loudness},
     story::{Background, Story},
     terrain::{Rng, START, on_ground},
     textures::Materials,
@@ -49,6 +50,8 @@ pub enum Page {
     /// Start, settings or quit.
     Front,
     Settings,
+    /// How loud everything is.
+    Sound,
     /// All keybindings.
     Keys,
     Character,
@@ -57,7 +60,8 @@ pub enum Page {
 pub const FRONT: [&str; 3] = ["Start", "Settings", "Quit"];
 /// The same page while playing.
 pub const PAUSED: [&str; 3] = ["Resume", "Settings", "Quit"];
-pub const SETTINGS: [&str; 3] = ["Controls", "Graphics", "Back"];
+pub const SETTINGS: [&str; 4] = ["Controls", "Graphics", "Sound", "Back"];
+pub const SOUND: [&str; 3] = ["FX", "Ambience", "Back"];
 
 /// What someone wants after using a menu, unless the menu has dealt with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,18 +71,40 @@ enum Act {
     Quit,
     /// Better or worse graphics.
     Graphics(i32),
+    Sound(Louder),
 }
 
-pub const KEYS: [(&str, &str); 17] = [
-    ("Tab", "Belongings, magic and quest journal"),
-    ("W A S D", "Move, steer a boat, choose in windows"),
+/// A change to one of the levels on the sound page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Louder {
+    ambience: bool,
+    by: i32,
+    /// From the loudest back to silence, for those who only click.
+    round: bool,
+}
+
+impl Louder {
+    fn make(self, loud: &mut Loudness) {
+        // Nobody turns a level and wants to hear nothing.
+        loud.muted = false;
+        let level = if self.ambience { &mut loud.ambience } else { &mut loud.fx };
+        *level += self.by;
+        *level =
+            if self.round { level.rem_euclid(LOUDEST + 1) } else { (*level).clamp(0, LOUDEST) };
+    }
+}
+
+pub const KEYS: [(&str, &str); 18] = [
+    ("Tab", "Belongings, magic, quest journal and map"),
+    ("W A S D", "Move, ride, steer a boat, choose in windows"),
     ("Left Shift", "Run"),
-    ("Space", "Jump"),
-    ("Left click", "Attack"),
-    ("Right click", "Block. Hold to draw a bow, let go to shoot"),
+    ("Space", "Jump, or fly up on a dragon"),
+    ("Left Ctrl", "Fly down"),
+    ("Left click", "Attack. Hold to draw a bow, let go to shoot"),
+    ("Right click", "Block"),
     ("Q", "Cast the active spell"),
     ("R", "Next spell"),
-    ("E", "Talk, take, use, search"),
+    ("E", "Talk, take, use, search, ride"),
     ("F", "Take all from a chest or a body"),
     ("X", "Drop what is chosen"),
     ("C", "Make things"),
@@ -120,6 +146,8 @@ pub struct Creation {
     pub front: usize,
     /// The same for the settings.
     pub setting: usize,
+    /// And for the levels of sound.
+    pub sound: usize,
     pub row: usize,
     name: String,
     /// Picks for body, background, skin, hair, hair colour, beard and clothes.
@@ -137,6 +165,7 @@ impl Creation {
             page: Page::Front,
             front: 0,
             setting: 0,
+            sound: 0,
             row: 0,
             name: String::new(),
             picks: COUNTS.map(|count| rng.index(count)),
@@ -178,8 +207,8 @@ impl Creation {
                 1 => (self.page, self.setting) = (Page::Settings, 0),
                 _ => return Some(Act::Quit),
             },
-            (Page::Settings, Key::ArrowDown | Key::Tab) => self.setting = (self.setting + 1) % 3,
-            (Page::Settings, Key::ArrowUp) => self.setting = (self.setting + 2) % 3,
+            (Page::Settings, Key::ArrowDown | Key::Tab) => self.setting = (self.setting + 1) % 4,
+            (Page::Settings, Key::ArrowUp) => self.setting = (self.setting + 3) % 4,
             (Page::Settings, Key::ArrowLeft) if self.setting == 1 => {
                 return Some(Act::Graphics(-1));
             }
@@ -189,9 +218,18 @@ impl Creation {
             (Page::Settings, Key::Enter) => match self.setting {
                 0 => self.page = Page::Keys,
                 1 => return Some(Act::Graphics(1)),
+                2 => (self.page, self.sound) = (Page::Sound, 0),
                 _ => self.page = Page::Front,
             },
             (Page::Settings, Key::Escape) => self.page = Page::Front,
+            (Page::Sound, Key::ArrowDown | Key::Tab) => self.sound = (self.sound + 1) % 3,
+            (Page::Sound, Key::ArrowUp) => self.sound = (self.sound + 2) % 3,
+            (Page::Sound, Key::ArrowLeft | Key::ArrowRight | Key::Enter) if self.sound < 2 => {
+                let by = if *key == Key::ArrowLeft { -1 } else { 1 };
+                let round = *key == Key::Enter;
+                return Some(Act::Sound(Louder { ambience: self.sound == 1, by, round }));
+            }
+            (Page::Sound, Key::Enter | Key::Escape) => self.page = Page::Settings,
             (Page::Keys, Key::Enter | Key::Escape) => self.page = Page::Settings,
             _ => {}
         }
@@ -203,6 +241,7 @@ impl Creation {
         match (self.page, under) {
             (Page::Front, Some(row)) => self.front = row,
             (Page::Settings, Some(row)) => self.setting = row,
+            (Page::Sound, Some(row)) => self.sound = row,
             _ => {}
         }
         // Outside of the rows, a click only closes the keybindings.
@@ -285,6 +324,7 @@ fn edit(
     playtest: Option<Res<crate::playtest::Playtest>>,
     mut pointing: Pointing,
     mut graphics: ResMut<Graphics>,
+    mut loud: ResMut<Loudness>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let mut keys: Vec<(Key, Option<String>)> = typed
@@ -322,6 +362,7 @@ fn edit(
     match chosen {
         Some(Act::Go) => creation.page = Page::Character,
         Some(Act::Graphics(by)) => *graphics = graphics.step(by),
+        Some(Act::Sound(change)) => change.make(&mut loud),
         Some(Act::Quit) => drop(exit.write(AppExit::Success)),
         None => {}
     }
@@ -336,6 +377,7 @@ pub fn pause(
     mut cursor: Single<&mut CursorOptions>,
     playtest: Option<Res<crate::playtest::Playtest>>,
     mut graphics: ResMut<Graphics>,
+    mut loud: ResMut<Loudness>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let (under, click) = pointing.read();
@@ -377,6 +419,7 @@ pub fn pause(
             }
         }
         Some(Act::Graphics(by)) => *graphics = graphics.step(by),
+        Some(Act::Sound(change)) => change.make(&mut loud),
         Some(Act::Quit) => drop(exit.write(AppExit::Success)),
         None => {}
     }
@@ -460,6 +503,30 @@ mod tests {
         menu.navigate(&Key::ArrowDown);
         assert_eq!(menu.navigate(&Key::ArrowLeft), Some(Act::Graphics(-1)));
         assert_eq!(menu.point(Some(1), true), Some(Act::Graphics(1)));
-        assert_eq!((menu.point(Some(2), true), menu.page), (None, Page::Front));
+        assert_eq!((menu.point(Some(3), true), menu.page), (None, Page::Front));
+    }
+
+    #[test]
+    fn the_levels_of_sound_can_be_changed() {
+        let mut menu = Creation::new(&mut Rng::new(1));
+        let mut loud = Loudness { muted: true, ..default() };
+        let mut apply = |act| match act {
+            Some(Act::Sound(change)) => {
+                change.make(&mut loud);
+                (loud.fx, loud.ambience, loud.muted)
+            }
+            other => panic!("{other:?}"),
+        };
+        menu.page = Page::Settings;
+        assert_eq!((menu.point(Some(2), true), menu.page), (None, Page::Sound));
+        // The keys stop at the ends, and clicks go round.
+        assert_eq!(apply(menu.navigate(&Key::ArrowRight)), (10, 10, false));
+        assert_eq!(apply(menu.navigate(&Key::ArrowLeft)), (9, 10, false));
+        assert_eq!(apply(menu.point(Some(1), true)), (9, 0, false));
+        assert_eq!(apply(menu.navigate(&Key::ArrowLeft)), (9, 0, false));
+        assert_eq!(apply(menu.navigate(&Key::ArrowRight)), (9, 1, false));
+        menu.navigate(&Key::ArrowDown);
+        assert_eq!((menu.navigate(&Key::ArrowLeft), menu.page), (None, Page::Sound));
+        assert_eq!((menu.navigate(&Key::Enter), menu.page), (None, Page::Settings));
     }
 }

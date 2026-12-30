@@ -29,12 +29,51 @@ Game is set in 12th century europe, world is in style of english/french/german a
 
 ## Game world
 Its a 3d game.
+In the forrest there should be wild beasts and game. They to appear randomly.
+### Starting area
 For now it will have just single village/settlement near coast and one forest area.
 Forest should have a road that leads to meadow, by the road there should be one or two windmills, inns and abandoned buildings.
 Once you get past meadow there is more forrest that leads to a city with a castle.
 That city is ruled by a great king.
 By the shore there should be a boat, you can get in and sail to island, there is only one island. Once you get there there will be random accurences there as well. Enemies there are skeletons and pirates. no NPC's there.
-In the forrest there should be wild beasts and game. They to appear randomly.
+Enemies:
+* Grey Wolf
+Animals:
+* Deer
+* Fox
+### Full map
+Apart from starting area, we should have different areas, one for each season: spring, summer, fall, winter.
+### Spring area
+Enemies:
+* Grey Wolf
+Animals:
+* Deer
+* Fox
+### Summer area
+Enemies:
+* Lion
+Animals:
+* Deer
+* Fox
+### Fall area
+Enemies:
+* Black wolf
+Animals:
+* Deer
+* Fox
+### Winter area
+Enemies:
+* Bear
+Animals:
+* Deer
+* Fox
+
+## Portals
+All around the world there should apprear portals randomly.
+It appears randomly all over main world, but is rare.
+It should take you to world, smaller than main one, where everything is uniuqe and randomly generated.
+It has uniuqe randomly generated enemies, at the end of it there is boss battle with uneque to each world boss. also chest with uniuqe loot that you can't find in mainworld, and exit to return to main world.
+Portals appear every 5 minutes, on random places on map, you can see it on map too. once 5 minute passes its closed and new one appears someone else.
 
 ## Gameplay
 Game can be played both in fps and 3rd person view.
@@ -45,7 +84,7 @@ Magic:  Described in items section under Magic
 
 ## Mecanics
 Bow:
-Right Click and hold to draw the bow, release mouse button to shoot.
+Left Click and hold to draw the bow, release mouse button to shoot.
 Corossbow: 
 Same as bow, it just takes little longer to reload
 
@@ -132,7 +171,9 @@ Once in game when pausing (esc) it should show you menu:
 In Settings:
 * Controls (Keybindings)
 * Graphics (should have 3 settings: High, medium, low)
+* Sound (control FX and ambience sound levels)
 
+### Inventory
 In game there should be popup interface, it should have tab for
 * All (all items)
 * Weapons
@@ -142,6 +183,15 @@ In game there should be popup interface, it should have tab for
 * Items (items you pick up around the world, once you can't use, like cup or pot)
 * Magic spells you know (set active spell)
 * Quest journal
+* Map
+
+#### Map
+Shows you entire world map, and where you are currenlty
+
+## Mounts
+* Donkey (little faster walking, but slowest mount)
+* Horse (fast)
+* Flying Dragon (can fly, faster than horse)
 
 ## Convenience features
 When you find item that is better than one you have in inventory, it should light up green. that applies to weapons and armor. In your inventory if you have multiple items best one should also appear green, unless you only have a single item.
@@ -157,3 +207,8 @@ When you find item that is better than one you have in inventory, it should ligh
 ## Sound
 Lets add footset sound when you and npc's are walking, mumbling of npc's no full dialoge yet.
 Ambient sound should change if you are in forrest, you should hear birds and wind and leafs shaken by wind.
+
+## Game modes
+By default its a 3d game, with fps or 3rd person view.
+But with if you are playing it on laptop and have no mouse, or you want to play it while doing something else.
+There should be easy to play alternate mode, like strategy top down RTS, or turn based mode.

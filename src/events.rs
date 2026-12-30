@@ -4,6 +4,7 @@
 use crate::{
     Screen,
     boat::Voyage,
+    lands,
     npc::{FIRST_EVENT_GROUP, FIRST_WILD_GROUP, Mind, Npc, Role, Side, Spawner, is_passing},
     player::{Controls, Player},
     story::Story,
@@ -143,8 +144,9 @@ fn direct(
     npcs: Query<(&Npc, &Transform)>,
     time: Res<Time>,
 ) {
-    // Nobody walks up to a boat.
-    if !controls.active() || voyage.aboard {
+    // Nobody walks up to a boat, or into another world.
+    let away = crate::realm::beyond(player.1.translation.x);
+    if !controls.active() || voyage.aboard || away {
         return;
     }
     let (player, at) = (player.0, player.1.translation);
@@ -162,7 +164,7 @@ fn direct(
             && npc.mind != Mind::Leave
             && t.translation.distance(at) < 40.0
     });
-    let quiet = CAMP.contains(at) || RUIN.contains(at) || CITY.contains(at);
+    let quiet = CAMP.contains(at) || RUIN.contains(at) || CITY.contains(at) || lands::quiet(at);
     if (busy || quiet) && director.force.is_none() && !trap {
         director.countdown = 15.0;
         return;

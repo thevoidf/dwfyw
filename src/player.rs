@@ -5,14 +5,16 @@ use crate::{
     body::{self, PALM},
     brew::Buffs,
     interact::{Died, Health, Hurt},
-    items::{Cut, Inventory, Item, ItemModels},
+    items::{Cut, Inventory, Item, ItemModels, Style},
     menu,
+    mount::{self, Mount, Riding},
     npc::Npc,
     people::{self, BodySystems, Character, Hair, Held, Look, Outfit, Rig},
-    pose::{Grip, Stance, view_arm},
+    pose::{Grip, pull, view_arm},
     story::{Background, Story},
     terrain::{self, smoothstep},
     textures::Materials,
+    unique::Power,
 };
 use avian3d::{math::*, prelude::*};
 use bevy::{
@@ -80,6 +82,8 @@ pub enum Panel {
     /// Spells to choose from, and books that haven't been read.
     Magic,
     Journal,
+    /// Where everything is, and the player.
+    Map,
     Craft,
     Talk,
     /// Looking through a chest or somebody's pockets.
@@ -153,7 +157,7 @@ struct ViewHand(usize);
 
 /// What the right hand holds.
 #[derive(Component)]
-struct ViewItem;
+pub struct ViewItem;
 
 /// How hurt the player looks, 0..1. Fades quickly.
 #[derive(Resource, Default)]
@@ -340,12 +344,13 @@ fn steer(
     let burden = 1.0 - 0.5 * smoothstep(60.0, 120.0, inventory.weight());
     let speed = if keys.pressed(KeyCode::ShiftLeft) { RUN_SPEED } else { WALK_SPEED }
         * burden
+        * if inventory.warded(Power::Striding) { 1.25 } else { 1.0 }
         * buffs.speed();
     character.wish = Quat::from_rotation_y(character.yaw) * wish.normalize_or_zero() * speed;
     // Drawing a bow takes some care.
     let slow = 1.0 - 0.5 * character.draw;
     character.wish *= slow;
-    // The right button draws a bow, and raises everything else to stop blows.
+    // The left button draws a bow instead, in `ranged.rs`.
     let shoots = character.style.ammo().is_some();
     character.blocking = mouse.pressed(MouseButton::Right) && !shoots && !character.seated;
     if character.blocking {
@@ -370,8 +375,8 @@ fn show_first_person_item(
     models: Res<ItemModels>,
 ) {
     let (Ok(held), Ok(hand)) = (held.single(), hand.single()) else { return };
-    match held.0 {
-        Some(item) => commands.entity(hand).insert(models.get(item)),
+    match held.0.and_then(|item| models.in_hand(item)) {
+        Some(model) => commands.entity(hand).insert(model),
         None => commands.entity(hand).remove::<(Mesh3d, MeshMaterial3d<StandardMaterial>)>(),
     };
 }
@@ -431,6 +436,7 @@ fn place_camera(
     player: Single<(&Player, &Character, &Transform)>,
     mut camera: Single<&mut Transform, (With<Camera3d>, Without<Player>)>,
     view: Res<View>,
+    (riding, mounts): (Res<Riding>, Query<&Mount>),
     space: SpatialQuery,
 ) {
     let (player, character, transform) = *player;
@@ -442,7 +448,9 @@ fn place_camera(
     camera.translation = eye;
     if *view == View::ThirdPerson {
         // Over the right shoulder, moving closer if something is in the way.
-        let offset = camera.rotation * Vec3::new(0.6, 0.15, 2.7);
+        let mount = riding.on.and_then(|on| mounts.get(on).ok());
+        let offset = mount.map_or(Vec3::new(0.6, 0.15, 2.7), |m| mount::camera_offset(m.species));
+        let offset = camera.rotation * offset;
         let (direction, distance) = Dir3::new_and_length(offset).unwrap();
         let free = space
             .cast_shape(
@@ -473,7 +481,6 @@ fn place_arms(
     let shoots = character.style.ammo().is_some();
     let stance = match character.stance() {
         Some(stance) => stance,
-        None if shoots => Stance::shooting(character.style, 0.0),
         None => character.waiting(),
     };
     let busy = character.stance().is_some();
@@ -484,7 +491,10 @@ fn place_arms(
     let mut shift = -Vec3::Y * 1.64 + bob;
     shift += if shoots {
         let aim = smoothstep(0.0, 0.5, character.draw);
-        Vec3::new(0.16, -0.17, 0.10).lerp(Vec3::new(0.03, 0.02, 0.02), aim)
+        let raised = Vec3::new(0.16, -0.17, 0.10).lerp(Vec3::new(0.03, 0.02, 0.02), aim);
+        // Held further out as it is drawn, to keep the hand on the string in view.
+        let out = if character.style == Style::Bow { pull(character.draw) } else { 0.0 };
+        raised + Vec3::new(0.0, 0.03, -0.22) * out
     } else {
         Vec3::new(0.02, 0.21, -0.14)
     };

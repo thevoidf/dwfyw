@@ -12,12 +12,16 @@ use crate::{
     people::Character,
     player::{Controls, Notices, Player},
     story::Story,
-    terrain::{self, Rng, on_ground},
+    terrain::{self, Rng, SITES, Season, on_ground},
     textures::Materials,
     unique::{Grade, treasure},
     world::{self, Meadow, Models, Owned, WorldReset},
 };
-use bevy::{ecs::system::SystemParam, mesh::skinning::SkinnedMeshInverseBindposes, prelude::*};
+use bevy::{
+    ecs::{entity_disabling::Disabled, query::Allow, system::SystemParam},
+    mesh::skinning::SkinnedMeshInverseBindposes,
+    prelude::*,
+};
 use std::f32::consts::{PI, TAU};
 
 pub fn plugin(app: &mut App) {
@@ -37,6 +41,10 @@ pub enum Kind {
     Pirates,
     Barrow,
     Hoard,
+    /// Bones that still hold a castle. Only in the land of winter.
+    Garrison,
+    /// The church in the bog, and who was in it.
+    Crypt,
 }
 
 impl Kind {
@@ -68,6 +76,7 @@ impl Kind {
         match self {
             Self::Bandits | Self::Graves => 7.0,
             Self::Pirates | Self::Barrow => 6.5,
+            Self::Garrison | Self::Crypt => 7.0,
             Self::Hoard => 2.4,
             Self::Cult => 7.5,
             Self::Hermit => 5.0,
@@ -80,6 +89,10 @@ pub struct Place {
     pub kind: Kind,
     pub at: Vec3,
     pub group: u32,
+    /// The land it is in, if that has a season.
+    land: Option<Season>,
+    /// It is always here, and fills up again once nobody is near.
+    fixed: bool,
     seen: bool,
     /// Seconds until another place takes over, once nobody is left alive here.
     pub quiet: Option<f32>,
@@ -89,7 +102,9 @@ pub struct Place {
 
 impl Place {
     fn new(kind: Kind, at: Vec3, group: u32) -> Self {
-        Self { kind, at, group, seen: false, quiet: None, replaced: false }
+        let land = Season::at(at.xz());
+        let fixed = FIXED.iter().any(|f| f.0 == kind && f.1.center == at.xz());
+        Self { kind, at, group, land, fixed, seen: false, quiet: None, replaced: false }
     }
 }
 
@@ -115,9 +130,44 @@ const AT_FIRST: [(Kind, usize); 8] = [
     (Kind::Hoard, 2),
 ];
 
+/// What is always in the same place, in the lands with a season.
+const FIXED: [(Kind, &terrain::Site); 6] = [
+    (Kind::Cult, &terrain::STONES),
+    (Kind::Pirates, &terrain::COVE),
+    (Kind::Graves, &terrain::BARROWS),
+    (Kind::Crypt, &terrain::SUNKEN),
+    (Kind::Cult, &terrain::RING),
+    (Kind::Garrison, &terrain::OLD_KEEP),
+];
+
+/// What else there is in each land. Together with the above, all of them are as
+/// dangerous as the land around the start, and hide as much.
+fn at_first(land: Season) -> [(Kind, usize); 5] {
+    let (cults, graves) = match land {
+        Season::Spring => (1, 2),
+        Season::Summer | Season::Winter => (2, 1),
+        Season::Fall => (0, 1),
+    };
+    let chests = if land == Season::Fall { 5 } else { 6 };
+    [
+        (Kind::Bandits, 2),
+        (Kind::Cult, cults),
+        (Kind::Graves, graves),
+        (Kind::Hermit, 1),
+        (Kind::Chest, chests),
+    ]
+}
+
 /// Somewhere in the woods or on the island with room for a place, away from all
 /// others.
-fn find_spot(rng: &mut Rng, kind: Kind, others: &[Place], away: Vec2, far: f32) -> Option<Vec3> {
+fn find_spot(
+    rng: &mut Rng,
+    kind: Kind,
+    land: Option<Season>,
+    others: &[Place],
+    away: Vec2,
+    far: f32,
+) -> Option<Vec3> {
     let r = kind.radius();
     // Robbers live in the big camp, and sometimes in the empty houses.
     let lairs: Vec<Vec2> = (0..terrain::FORSAKEN.len())
@@ -131,15 +181,21 @@ fn find_spot(rng: &mut Rng, kind: Kind, others: &[Place], away: Vec2, far: f32) 
     // Places stay, so bad neighbours would spoil an inn for a whole life.
     let unwelcome = |p: Vec2| {
         matches!(kind, Kind::Bandits | Kind::Cult | Kind::Graves)
-            && [&terrain::INNS[0], &terrain::INNS[1], &terrain::VILLAGE]
-                .iter()
-                .any(|site| site.center.distance(p) < site.radius + r + 24.0)
+            && if land.is_some() {
+                SITES.iter().any(|site| site.center.distance(p) < site.radius + r + 20.0)
+            } else {
+                [&terrain::INNS[0], &terrain::INNS[1], &terrain::VILLAGE]
+                    .iter()
+                    .any(|site| site.center.distance(p) < site.radius + r + 24.0)
+            }
     };
     let island = kind.on_island();
     for _ in 0..3000 {
         let p = if island {
             let out = Vec2::from_angle(rng.range(0.0, TAU)) * rng.unit().sqrt();
             terrain::ISLE.center + out * (terrain::ISLE.radius + 4.0)
+        } else if let Some([low, high]) = land.map(Season::bounds) {
+            Vec2::new(rng.range(low.x, high.x), rng.range(low.y, high.y))
         } else {
             Vec2::new(rng.range(-150.0, 145.0), rng.range(-100.0, 100.0))
         };
@@ -160,8 +216,15 @@ fn find_spot(rng: &mut Rng, kind: Kind, others: &[Place], away: Vec2, far: f32) 
                 && terrain::trodden(q.x, q.y) < 0.1
                 && (terrain::height(q.x, q.y) - level).abs() < 0.16 * r + 0.2
         });
-        let good = good && (!island || level > 0.7);
-        if good && (island || woods > 0.25) {
+        let good = good && (!(island || land.is_some()) || level > 0.9);
+        // Not all of these lands have thick woods.
+        let good = good
+            && land.is_none_or(|land| {
+                land.share(p.x, p.y) > 0.6
+                    && !terrain::on_ice(p.x, p.y)
+                    && terrain::crop(p.x, p.y).is_none()
+            });
+        if good && (island || woods > if land.is_some() { 0.03 } else { 0.25 }) {
             return Some(on_ground(p.x, p.y));
         }
     }
@@ -185,7 +248,7 @@ pub struct Tools<'w, 's> {
         'w,
         's,
         (Entity, &'static Transform),
-        Or<(With<Choppable>, With<Mineable>, With<Pickup>)>,
+        (Or<(With<Choppable>, With<Mineable>, With<Pickup>)>, Allow<Disabled>),
     >,
 }
 
@@ -385,6 +448,26 @@ impl Tools<'_, '_> {
                     self.person(Role::Skeleton, p, group);
                 }
             }
+            Kind::Garrison => {
+                self.meadow.mow(at.xz(), 5.0);
+                let hall = crate::lands::lair(&terrain::OLD_KEEP).unwrap();
+                let chest = self.buildings.spot("ruin", "chest", hall);
+                self.chest("The Old Lord's Chest", chest, 0.8, group, None);
+                for i in 0..4 + self.story.rng.index(2) {
+                    let (p, _) = around(i as f32 * 1.25, 8.5);
+                    self.person(Role::Skeleton, p, group);
+                }
+            }
+            Kind::Crypt => {
+                let church = crate::lands::lair(&terrain::SUNKEN).unwrap();
+                let chest = self.buildings.spot("ruin", "chest", church);
+                let chest = chest * Transform::from_xyz(0.0, 0.42, 0.0);
+                self.chest("Drowned Chest", chest, 0.7, group, None);
+                for i in 0..3 + self.story.rng.index(2) {
+                    let (p, _) = around(i as f32 * 1.6, 7.6);
+                    self.person(Role::Zombie, p, group);
+                }
+            }
             Kind::Hoard => {
                 let chest = Transform::from_translation(at - Vec3::Y * 0.12)
                     .with_rotation(Quat::from_rotation_y(turn) * Quat::from_rotation_z(-0.09));
@@ -438,7 +521,7 @@ fn settle(mut tools: Tools, mut places: ResMut<Places>) {
     *places = Places { next: FIRST_PLACE_GROUP, ..default() };
     for (kind, count) in AT_FIRST {
         for _ in 0..count {
-            add(&mut tools, &mut places, kind, terrain::START, 24.0);
+            add(&mut tools, &mut places, kind, None, terrain::START, 24.0);
         }
     }
     for i in 0..terrain::FORSAKEN.len() {
@@ -454,18 +537,42 @@ fn settle(mut tools: Tools, mut places: ResMut<Places>) {
         let at = home * Transform::from_xyz(-0.4, 0.12, -1.75);
         tools.chest("Family Chest", at, 0.25, group, Some(Owned::Household));
     }
+    // The middle is the same whatever there is around it.
+    let other = tools.story.rng.fork(5);
+    let kept = std::mem::replace(&mut tools.story.rng, other);
+    for (kind, site) in FIXED {
+        found(&mut tools, &mut places, kind, site.ground());
+    }
+    for land in Season::ALL {
+        for (kind, count) in at_first(land) {
+            for _ in 0..count {
+                add(&mut tools, &mut places, kind, Some(land), terrain::START, 24.0);
+            }
+        }
+    }
+    tools.story.rng = kept;
 }
 
 /// Returns whether there was room for it.
-fn add(tools: &mut Tools, places: &mut Places, kind: Kind, away: Vec2, far: f32) -> bool {
-    let Some(at) = find_spot(&mut tools.story.rng, kind, &places.all, away, far) else {
-        return false;
-    };
+fn add(
+    tools: &mut Tools,
+    places: &mut Places,
+    kind: Kind,
+    land: Option<Season>,
+    away: Vec2,
+    far: f32,
+) -> bool {
+    let spot = find_spot(&mut tools.story.rng, kind, land, &places.all, away, far);
+    let Some(at) = spot else { return false };
+    found(tools, places, kind, at);
+    true
+}
+
+fn found(tools: &mut Tools, places: &mut Places, kind: Kind, at: Vec3) {
     let group = places.next;
     places.next += 1;
     tools.raise(kind, at, group);
     places.all.push(Place::new(kind, at, group));
-    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -518,6 +625,8 @@ fn watch(
                 Kind::Graves => "The dead lie still again",
                 Kind::Pirates => "These pirates have made their last voyage",
                 Kind::Barrow => "The bones lie still again",
+                Kind::Garrison => "The castle has fallen again",
+                Kind::Crypt => "The bog is silent",
                 Kind::Hermit | Kind::Chest | Kind::Hoard => continue,
             };
             if near < 50.0 {
@@ -534,8 +643,15 @@ fn watch(
         } else {
             (&Kind::WOODS[..], 60.0)
         };
-        let kind = kinds[tools.story.rng.index(kinds.len())];
-        places.all[i].replaced = add(&mut tools, &mut places, kind, here.xz(), far);
+        let old = &places.all[i];
+        places.all[i].replaced = if old.fixed {
+            // The same again, but not in front of anybody's eyes.
+            old.at.distance(here) > 90.0
+        } else {
+            let land = old.land;
+            let kind = kinds[tools.story.rng.index(kinds.len())];
+            add(&mut tools, &mut places, kind, land, here.xz(), far)
+        };
     }
     let over = places.all.iter().position(|p| {
         let far = if p.kind.on_island() { 45.0 } else { 70.0 };
@@ -546,6 +662,9 @@ fn watch(
         let dead = npcs.iter().filter(|n| n.1.group == old.group && n.1.side != Side::Friend);
         for entity in left.chain(dead.map(|n| n.0)) {
             tools.commands.entity(entity).despawn();
+        }
+        if old.fixed {
+            found(&mut tools, &mut places, old.kind, old.at);
         }
     }
 }
@@ -567,7 +686,7 @@ mod tests {
             let mut all: Vec<Place> = Vec::new();
             for (kind, count) in AT_FIRST {
                 for _ in 0..count {
-                    let at = find_spot(&mut rng, kind, &all, terrain::START, 24.0);
+                    let at = find_spot(&mut rng, kind, None, &all, terrain::START, 24.0);
                     let at = at.unwrap_or_else(|| panic!("no room for {kind:?} with seed {seed}"));
                     all.push(Place::new(kind, at, 0));
                 }
@@ -584,6 +703,23 @@ mod tests {
             for place in &all {
                 assert_eq!(terrain::on_island(place.at.xz()), place.kind.on_island());
                 assert!(place.at.y > 0.5, "{:?} is under water", place.kind);
+            }
+            all.extend(FIXED.map(|(kind, site)| Place::new(kind, site.ground(), 0)));
+            assert!(all.iter().rev().take(FIXED.len()).all(|p| p.fixed && p.land.is_some()));
+            for land in Season::ALL {
+                for (kind, count) in at_first(land) {
+                    for _ in 0..count {
+                        let at = find_spot(&mut rng, kind, Some(land), &all, terrain::START, 24.0);
+                        let at = at.unwrap_or_else(|| panic!("no room for {kind:?} in {land:?}"));
+                        all.push(Place::new(kind, at, 0));
+                    }
+                }
+                let danger = |land: Option<Season>| {
+                    let own = all.iter().filter(|p| p.land == land && !p.kind.on_island());
+                    own.filter(hostile).count()
+                };
+                let danger = danger(Some(land)) + (land == Season::Summer) as usize;
+                assert_eq!(danger, 6, "{land:?} is not as hard as the rest");
             }
             firsts.push(all[0].at.round().as_ivec3());
         }

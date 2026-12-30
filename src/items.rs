@@ -276,7 +276,7 @@ impl Item {
         all.extend(Spell::looks().map(Book));
         all.extend(crate::unique::Unique::looks().map(Unique));
         all.extend(Garment::looks().map(Clothes));
-        all.extend(Species::ALL.map(Pelt));
+        all.extend(Species::WILD.map(Pelt));
         all.extend(Brew::ALL.map(Potion));
         all.extend(Crop::ALL.map(Seeds));
         all.extend(Crop::ALL.map(Produce));
@@ -357,10 +357,13 @@ impl Item {
             Stew => "Stew",
             RawMeat => "Raw Meat",
             Roast => "Roast Meat",
-            Pelt(Species::Wolf) => "Wolf Pelt",
+            Pelt(Species::Wolf) => "Grey Wolf Pelt",
+            Pelt(Species::BlackWolf) => "Black Wolf Pelt",
+            Pelt(Species::Bear) => "Bear Skin",
             Pelt(Species::Fox) => "Fox Pelt",
             Pelt(Species::Lion) => "Lion Skin",
             Pelt(Species::Deer) => "Deer Hide",
+            Pelt(_) => "Hide",
             Antlers => "Antlers",
             Bandage => "Bandage",
             Potion(brew) => brew.name(),
@@ -436,7 +439,7 @@ impl Item {
             Apple | Mug | Potion(_) => 0.3,
             Bread | Dagger | Roast => 0.6,
             RawMeat | Pelt(Species::Fox) => 1.0,
-            Pelt(Species::Lion) => 4.0,
+            Pelt(Species::Lion | Species::Bear) => 4.0,
             Pelt(_) | Antlers => 2.0,
             Stew | Pot => 1.0,
             Wood | Stone | IronIngot | Club | IronSword => 2.0,
@@ -480,10 +483,10 @@ impl Item {
             Stew => 8,
             RawMeat => 4,
             Roast => 9,
-            Pelt(Species::Deer) => 14,
-            Pelt(Species::Wolf) => 22,
+            Pelt(Species::Deer | Species::Donkey | Species::Horse | Species::Dragon) => 14,
+            Pelt(Species::Wolf | Species::BlackWolf) => 22,
             Pelt(Species::Fox) => 30,
-            Pelt(Species::Lion) => 120,
+            Pelt(Species::Lion | Species::Bear) => 120,
             Antlers => 26,
             StonePickaxe => 12,
             IronIngot | Axe | Dagger => 18,
@@ -807,15 +810,44 @@ impl Inventory {
 
 /// The models of all items, for lying on the ground or being held.
 #[derive(Resource)]
-pub struct ItemModels(HashMap<Item, (Handle<Mesh>, Handle<StandardMaterial>)>);
+pub struct ItemModels {
+    all: HashMap<Item, (Handle<Mesh>, Handle<StandardMaterial>)>,
+    /// Bows without their string, for those who hold them.
+    limbs: HashMap<Item, Handle<Mesh>>,
+    pub string: Handle<Mesh>,
+}
+
+/// Where the string is tied to the upper end of a bow. The lower is the same
+/// distance below the hand.
+pub const BOW_TIP: Vec3 = Vec3::new(0.0, 0.68, 0.17);
+const STRING: Vec3 = Vec3::new(0.5, 0.45, 0.35);
 
 impl ItemModels {
     pub fn new(meshes: &mut Assets<Mesh>, materials: &Materials) -> Self {
-        Self(Item::all().into_iter().map(|item| (item, model(item, meshes, materials))).collect())
+        let looks = Item::all();
+        let bows = looks.iter().filter(|i| i.weapon().is_some_and(|w| w.style == Style::Bow));
+        let limbs = bows.map(|&bow| (bow, model(bow, false, meshes, materials).0)).collect();
+        // One metre of it, to be stretched.
+        let mut string = MeshBuilder::default();
+        string.limb(&[Vec3::ZERO, Vec3::Y], &[0.002; 2], 4, STRING);
+        let string = meshes.add(string.build());
+        let all = looks.into_iter().map(|i| (i, model(i, true, meshes, materials))).collect();
+        Self { all, limbs, string }
+    }
+
+    /// What somebody has in their hand. A bow is put together in `ranged.rs`
+    /// instead, since it moves.
+    pub fn in_hand(&self, item: Item) -> Option<(Mesh3d, MeshMaterial3d<StandardMaterial>)> {
+        (!self.limbs.contains_key(&item.look())).then(|| self.get(item))
+    }
+
+    pub fn limbs(&self, item: Item) -> Option<(Mesh3d, MeshMaterial3d<StandardMaterial>)> {
+        let mesh = self.limbs.get(&item.look())?;
+        Some((Mesh3d(mesh.clone()), self.get(item).1))
     }
 
     pub fn get(&self, item: Item) -> (Mesh3d, MeshMaterial3d<StandardMaterial>) {
-        let (mesh, material) = &self.0[&item.look()];
+        let (mesh, material) = &self.all[&item.look()];
         (Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()))
     }
 }
@@ -824,6 +856,7 @@ impl ItemModels {
 /// facing -Z. Other items stand on the origin.
 fn model(
     item: Item,
+    strung: bool,
     meshes: &mut Assets<Mesh>,
     materials: &Materials,
 ) -> (Handle<Mesh>, Handle<StandardMaterial>) {
@@ -844,8 +877,10 @@ fn model(
         Some(Grade::Fine) => IRON * 1.25,
         Some(Grade::Rare) => Vec3::new(0.26, 0.29, 0.36),
         Some(Grade::Fabled) => IRON * 1.7,
+        Some(Grade::Otherworldly) => Vec3::new(0.075, 0.060, 0.105),
         None => IRON,
     };
+    let tinge = if let Unique(unique) = item { unique.tinge() } else { None };
     let trim = if grade >= Some(Grade::Rare) { gold } else { iron * 0.75 };
     let item = item.plain();
     let material = match item {
@@ -922,13 +957,14 @@ fn model(
             &materials.metal
         }
         Bow => {
-            let bend = |t: f32| Vec3::new(0.0, t * 0.68, -0.13 + 0.17 * t * t);
+            let bend = |t: f32| Vec3::new(0.0, t * BOW_TIP.y, t * t * BOW_TIP.z);
             let along: Vec<f32> = (-6..=6).map(|i| i as f32 / 6.0).collect();
-            let points: Vec<Vec3> = along.iter().map(|&t| bend(t) + Vec3::Z * 0.13).collect();
+            let points: Vec<Vec3> = along.iter().map(|&t| bend(t)).collect();
             let radii: Vec<f32> = along.iter().map(|t| 0.017 - 0.010 * t.abs()).collect();
             m.limb(&points, &radii, 8, TIMBER * 1.3);
-            let ends = [points[0], points[12]];
-            m.limb(&ends, &[0.002; 2], 4, Vec3::new(0.5, 0.45, 0.35));
+            if strung {
+                m.limb(&[points[0], points[12]], &[0.002; 2], 4, STRING);
+            }
             m.limb(
                 &[up(-0.06), up(0.06)],
                 &[0.021; 2],
@@ -948,12 +984,7 @@ fn model(
                 p(0.36, 0.03, -0.30),
             ];
             m.limb(&bow, &[0.008, 0.014, 0.018, 0.014, 0.008], 7, iron);
-            m.limb(
-                &[bow[0], p(0.0, 0.055, -0.12), bow[4]],
-                &[0.003; 3],
-                4,
-                Vec3::new(0.5, 0.45, 0.35),
-            );
+            m.limb(&[bow[0], p(0.0, 0.055, -0.12), bow[4]], &[0.003; 3], 4, STRING);
             m.limb(&[p(0.0, 0.03, -0.45), p(0.0, 0.03, -0.55)], &[0.012, 0.030], 7, trim);
             m.limb(&[p(0.0, 0.0, 0.05), p(0.0, -0.09, 0.12)], &[0.007, 0.005], 5, iron);
             &materials.metal
@@ -964,12 +995,12 @@ fn model(
             m.limb(&[up(long), up(long + 0.05)], &[0.012, 0.001], 5, IRON);
             for turn in 0..3 {
                 let turn = Quat::from_rotation_y(turn as f32 * 2.094);
-                let feather = Vec3::new(0.001, 0.1, 0.05);
+                let feather = Vec3::new(0.001, 0.09, 0.016);
                 m.block(
-                    up(0.07 - long) + turn * Vec3::Z * 0.02,
+                    up(0.07 - long) + turn * Vec3::Z * 0.012,
                     feather,
                     turn,
-                    Vec3::new(0.5, 0.46, 0.4),
+                    Vec3::new(0.34, 0.30, 0.25),
                 );
             }
             &materials.cloth
@@ -1103,8 +1134,10 @@ fn model(
             let (back, belly, size) = match species {
                 Species::Wolf => ((0.10, 0.088, 0.075), (0.30, 0.26, 0.20), 0.85),
                 Species::Fox => ((0.33, 0.105, 0.026), (0.55, 0.50, 0.43), 0.55),
+                Species::BlackWolf => ((0.022, 0.021, 0.023), (0.085, 0.08, 0.078), 0.85),
+                Species::Bear => ((0.115, 0.064, 0.034), (0.20, 0.13, 0.075), 1.25),
                 Species::Lion => ((0.33, 0.205, 0.092), (0.48, 0.37, 0.24), 1.2),
-                Species::Deer => ((0.19, 0.092, 0.042), (0.42, 0.33, 0.23), 1.0),
+                _ => ((0.19, 0.092, 0.042), (0.42, 0.33, 0.23), 1.0),
             };
             let (back, belly) = (Vec3::from(back), Vec3::from(belly));
             // Spread out flat, with four legs, a neck and a tail.
@@ -1178,6 +1211,7 @@ fn model(
             let color = match (item, grade) {
                 (Gambeson, Some(Grade::Rare)) => Vec3::new(0.12, 0.16, 0.30),
                 (Gambeson, Some(Grade::Fabled)) => Vec3::new(0.38, 0.05, 0.05),
+                (Gambeson, Some(Grade::Otherworldly)) => Vec3::new(0.05, 0.03, 0.10),
                 (Gambeson, _) => Vec3::new(0.36, 0.29, 0.19),
                 _ => iron,
             };
@@ -1230,7 +1264,8 @@ fn model(
             &materials.cloth
         }
     };
-    (meshes.add(m.build()), material.clone())
+    // What comes from elsewhere shines from within.
+    (meshes.add(m.build()), tinge.map_or(material, |i| &materials.strange[i]).clone())
 }
 
 /// An axe blade reaching from the handle to `front`, widening on the way.

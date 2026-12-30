@@ -15,9 +15,11 @@ import bevy_pbr::render::{
 @group(constants::MATERIAL_BIND_GROUP) @binding(103) var cover: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var smoothly: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(105) var mood: texture_2d<f32>;
+// How much it is spring, summer, fall and winter, every four metres.
+@group(constants::MATERIAL_BIND_GROUP) @binding(106) var year: texture_2d<f32>;
 
-const MAP: vec2<f32> = vec2<f32>(768.0, 256.0);
-const CORNER: vec2<f32> = vec2<f32>(-512.0, -128.0);
+const MAP: vec2<f32> = vec2<f32>(896.0, 768.0);
+const CORNER: vec2<f32> = vec2<f32>(-512.0, -384.0);
 
 struct Layer {
     color: vec3<f32>,
@@ -48,6 +50,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let at = ((p - CORNER) * 2.0 + 0.5) / (MAP * 2.0 + 1.0);
     let what = textureSampleLevel(cover, smoothly, at, 0.0);
     let how = textureSampleLevel(mood, smoothly, at, 0.0);
+    let season = textureSampleLevel(year, smoothly, ((p - CORNER) / 4.0 + 0.5) / (MAP / 4.0 + 1.0), 0.0);
     let steep = 1.0 - smoothstep(0.72, 0.86, pbr.world_normal.y);
 
     // Turf, with a larger copy turned askew mixed in to hide the repeats.
@@ -58,6 +61,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Dry grass keeps its light and shade, but not its green.
     let light = dot(ground.color, vec3(0.30, 0.59, 0.11));
     var turf = mix(ground.color, light * vec3(0.95, 1.12, 0.36), 0.35);
+    turf = mix(turf, light * vec3(0.80, 1.38, 0.30), season.r * 0.55);
+    turf = mix(turf, light * vec3(1.62, 1.28, 0.46), season.g * 0.60);
     turf = mix(turf, light * vec3(1.75, 1.25, 0.50), how.r * 0.75);
     turf = mix(turf, light * vec3(1.45, 1.22, 0.82), how.g * 0.85);
     ground.color = turf * (0.85 + 0.5 * how.a) * 1.35;
@@ -103,6 +108,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let moss = smoothstep(0.55, 0.8, pbr.world_normal.y) * smoothstep(0.25, 0.6, how.a);
         rock.color = mix(rock.color, rock.color * vec3(0.55, 0.75, 0.30), moss * 0.7);
         ground = lay(ground, rock, stony);
+    }
+
+    // Snow lies wherever it can hold on, thinner where people walk.
+    let snow = smoothstep(0.25, 0.6, season.a + (how.a - 0.5) * 0.35)
+        * (1.0 - 0.72 * what.g) * smoothstep(0.60, 0.80, pbr.world_normal.y + (how.a - 0.5) * 0.12);
+    if snow > 0.01 {
+        let drift = textureSampleGrad(colors, tiled, skew * p / 3.1, 4, skew * dx / 3.1, skew * dy / 3.1);
+        let grain = textureSampleGrad(normals, tiled, p / 2.6, 4, dx / 2.6, dy / 2.6).xy * 2.0 - 1.0;
+        let white = vec3(0.60, 0.66, 0.76) * (0.88 + 0.22 * drift.a);
+        ground = lay(ground, Layer(white, 0.62, vec2(grain.x, -grain.y) * 0.45), snow);
+        pbr.material.perceptual_roughness = mix(pbr.material.perceptual_roughness, 0.72, snow);
     }
 
     let far = distance(view.world_position.xyz, in.world_position.xyz);
